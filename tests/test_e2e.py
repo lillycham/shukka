@@ -112,6 +112,35 @@ class E2E(unittest.TestCase):
         self.assertEqual(self.instances(), {})
         self.assertEqual(self.runs()[0]["phase"], "dry_run")
 
+    def oci_args(self, *app_args: str, opts: tuple[str, ...] = ()) -> list[str]:
+        return ["run", "ghcr.io/example/train:v1", "--deploy", "oci", "--provider", "mock",
+                "--max-price", "0.5", *opts, "--", *app_args]
+
+    def test_oci_runs_entrypoint_without_nix(self) -> None:
+        # No stub and no real nix: command mode must not need Nix at all.
+        self.env["PATH"] = ":".join(d for d in os.environ["PATH"].split(":")
+                                    if not (Path(d) / "nix").exists())
+        p = self.shukka(*self.oci_args("hello", "oci", opts=("--entrypoint", f"bash {FIXTURE}/run.sh")))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("hello from the workload: hello oci", p.stdout)
+        self.assertNotIn("Nix", p.stdout)
+        [r] = self.runs()
+        self.assertEqual((r["phase"], r["workload_exit"]), ("destroyed", 0))
+        self.assertEqual((Path(r["artifacts_dir"]) / "result.txt").read_text().strip(), "args: hello oci")
+        self.assert_clean()
+
+    def test_oci_dry_run_boots_the_image(self) -> None:
+        p = self.shukka(*self.oci_args(opts=("--entrypoint", "/bin/train --fast", "--dry-run")))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("would create: image=ghcr.io/example/train:v1", p.stderr)
+        self.assertIn("oci: run /bin/train --fast", p.stderr)
+
+    def test_oci_without_entrypoint_rents_nothing(self) -> None:
+        p = self.shukka(*self.oci_args())
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("needs --entrypoint", p.stderr)
+        self.assertEqual(self.instances(), {})
+
     def test_no_matching_offer(self) -> None:
         p = self.shukka("run", str(FIXTURE), "--provider", "mock", "--max-price", "0.01")
         self.assertEqual(p.returncode, 2)

@@ -13,6 +13,7 @@ from importlib import resources
 from pathlib import Path
 
 from . import state
+from .deploy import Deployment, LaunchPlan, make_deployment
 from .mock import MockProvider
 from .provider import Constraints, Instance, Offer, Provider, ProviderError
 from .state import Run
@@ -24,10 +25,6 @@ EXIT_NO_OFFER = 2
 EXIT_DESTROY_FAILED = 3
 EXIT_NOT_CONFIRMED = 4
 EXIT_INTERRUPTED = 130
-
-ONSTART = ("export -p | grep -E 'CONTAINER_(ID|API_KEY)=' > /root/.shukka-container-env; "
-           "chmod 600 /root/.shukka-container-env")
-
 
 def say(msg: str) -> None:
     print(f"[shukka] {msg}", file=sys.stderr, flush=True)
@@ -50,11 +47,13 @@ def make_transport(provider: Provider, inst: Instance, identity: str | None) -> 
 
 @dataclass
 class RunSpec:
-    flake: str
+    target: str  # a flake ref (deploy nix) or an image ref (deploy oci)
     args: list[str] = field(default_factory=list)
     constraints: Constraints = field(default_factory=Constraints)
     provider: str = "vast"
-    image: str = "nvidia/cuda:12.4.1-base-ubuntu22.04"
+    deploy: str = "nix"
+    image: str = "nvidia/cuda:12.4.1-base-ubuntu22.04"  # base image for deploy nix
+    entrypoint: str | None = None  # command for deploy oci
     identity: str | None = None
     max_duration: float = 3600
     ready_timeout: float = 900
@@ -97,15 +96,6 @@ def signals_masked():
             signal.signal(s, h)
 
 
-def resolve_flake(ref: str, work: str) -> tuple[str, Path | None]:
-    """Local flake directories are uploaded and evaluated on the instance."""
-    path, hash_, attr = ref.partition("#")
-    local = path[len("path:"):] if path.startswith("path:") else path
-    if (path.startswith("path:") or ":" not in path) and Path(local or ".").is_dir():
-        return f"path:{work}/flake" + (f"#{attr}" if hash_ else ""), Path(local or ".").resolve()
-    return ref, None
-
-
 def bootstrap_script() -> bytes:
     return resources.files("shukka").joinpath("bootstrap.sh").read_bytes()
 
@@ -133,11 +123,18 @@ def stale_runs() -> list[Run]:
 
 def run(spec: RunSpec) -> int:
     provider = make_provider(spec.provider)
+    deployment = make_deployment(spec.deploy)
+    try:
+        plan = deployment.plan(spec)
+        deployment.describe(spec, "/workspace/shukka")  # validates the spec early
+    except ValueError as e:
+        say(f"error: {e}")
+        return EXIT_INFRA
     for r in stale_runs():
         say(f"WARNING: run {r.run_id} ({r.provider}, instance {r.instance_id}) is unfinished "
             f"and its client is gone. Run `shukka cleanup` to destroy it.")
 
-    r = Run(run_id=state.new_run_id(), provider=provider.name, flake=spec.flake)
+    r = Run(run_id=state.new_run_id(), provider=provider.name, flake=spec.target)
     r.save()
     say(f"run {r.run_id}; state in {r.path}")
 
@@ -155,14 +152,11 @@ def run(spec: RunSpec) -> int:
     say(f"selected {offer.summary()} ({len(offers)} matched)")
 
     if spec.dry_run:
-        remote_ref, local = resolve_flake(spec.flake, "/workspace/shukka")
         say("dry run: nothing will be rented")
-        say(f"  would create: image={spec.image} disk={spec.constraints.disk_gb}GB "
+        say(f"  would create: image={plan.image} disk={spec.constraints.disk_gb}GB "
             f"label={state.label_for(r.run_id)}")
-        if local:
-            say(f"  would upload {local} and run: nix run {remote_ref}")
-        else:
-            say(f"  would run on the instance: nix run {remote_ref}")
+        for line in deployment.describe(spec, "/workspace/shukka"):
+            say(f"  {deployment.name}: {line}")
         say(f"  max duration {spec.max_duration:.0f}s, worst-case cost ${offer.price * spec.max_duration / 3600:.2f}")
         for o in offers[1:5]:
             say(f"  alternative: {o.summary()}")
@@ -177,7 +171,7 @@ def run(spec: RunSpec) -> int:
     transport: Transport | None = None
     try:
         with interrupts_as_exceptions():
-            rc, transport = _provision_and_run(spec, provider, r, offer)
+            rc, transport = _provision_and_run(spec, provider, deployment, plan, r, offer)
     except (KeyboardInterrupt, Interrupted) as e:
         say(f"interrupted ({type(e).__name__} {e}); cleaning up")
         r.set(error=f"interrupted: {e}")
@@ -217,12 +211,13 @@ def run(spec: RunSpec) -> int:
     return rc
 
 
-def _provision_and_run(spec: RunSpec, provider: Provider, r: Run, offer: Offer) -> tuple[int, Transport]:
+def _provision_and_run(spec: RunSpec, provider: Provider, deployment: Deployment, plan: LaunchPlan,
+                       r: Run, offer: Offer) -> tuple[int, Transport]:
     label = state.label_for(r.run_id)
     r.set(state.CREATING, offer=offer.raw)
     try:
-        iid = provider.create(offer, image=spec.image, disk_gb=spec.constraints.disk_gb,
-                              label=label, onstart=ONSTART)
+        iid = provider.create(offer, image=plan.image, disk_gb=spec.constraints.disk_gb,
+                              label=label, onstart=plan.onstart)
     except ProviderError:
         # The request may have succeeded even though the response was lost.
         found = _find_by_label(provider, label)
@@ -254,17 +249,12 @@ def _provision_and_run(spec: RunSpec, provider: Provider, r: Run, offer: Offer) 
     say(f"connecting: {transport.describe()}")
     transport.wait_reachable(timeout=max(60.0, deadline - time.monotonic()))
 
-    remote_ref, local = resolve_flake(spec.flake, transport.work)
-    if local:
-        say(f"uploading flake {local}")
-        transport.upload_dir(local, f"{transport.work}/flake")
+    mode_env = deployment.prepare(transport, spec)
     args_file = f"{transport.work}/args"
     transport.put_file(args_file, b"".join(a.encode() + b"\0" for a in spec.args))
     transport.put_file(f"{transport.work}/env.sh", env_sh({
-        "SHUKKA_FLAKE": remote_ref,
+        **mode_env,
         "SHUKKA_ARGS_FILE": args_file,
-        "SHUKKA_NIX_CONFIG": spec.nix_config,
-        "SHUKKA_INSTALL_NIX": "1" if spec.install_nix else "0",
         "SHUKKA_WATCHDOG_S": str(int(spec.max_duration + spec.watchdog_grace)),
         "SHUKKA_HEARTBEAT_TIMEOUT_S": str(int(spec.heartbeat_timeout)),
         "SHUKKA_WATCHDOG_CMD": os.environ.get("SHUKKA_WATCHDOG_CMD", ""),

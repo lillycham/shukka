@@ -38,6 +38,40 @@ python -m shukka run ./my-flake#train --gpu RTX_4090 --min-vram 24 \
 
 `nix run .` also works and puts `vastai` and `ssh` on PATH.
 
+To boot a ready-made image instead (no Nix on the host), use `--deploy oci`:
+
+```bash
+python -m shukka run ghcr.io/me/train:v1 --deploy oci --entrypoint /bin/train \
+  --gpu RTX_4090 --max-price 0.6 -- --epochs 3
+```
+
+## Architecture
+
+```
+              Job specification            (RunSpec; CLI flags for now)
+             ┌───────┴────────┐
+        Deployment ──plan──▶ Scheduling    (shukka/deploy.py, shukka/provider.py)
+                              │
+             ┌──────────── bracket ───────┐
+             │ deploy → execute → collect │ (runner.py, transport.py)
+             └──── always: destroy ───────┘
+                              ▼
+                    Artifacts + logs
+```
+
+- **Scheduling** (`Provider`) finds and rents instances: `vast`, or `mock`
+  for tests.
+- **Deployment** (`Deployment`) decides how the job gets onto the
+  instance. `plan()` gives the image and the onstart hook for the create call.
+  `prepare()` runs after ssh comes up and returns the bootstrap mode.
+  - `nix` (default): boot a CUDA base image, install Nix, `nix run` the flake.
+  - `oci`: boot the target image and run `--entrypoint` in it. Vast replaces
+    the image's own entrypoint with its ssh setup, so the command must be
+    given. The image must have `bash`. It should also have `curl`, because
+    the watchdog needs it.
+- The two choices are independent. They meet only at create time.
+- Cleanup is a bracket around everything after the create call.
+
 ## How it works
 
 1. **Search** with `vastai search offers` (free). The constraints are
@@ -51,9 +85,11 @@ python -m shukka run ./my-flake#train --gpu RTX_4090 --min-vram 24 \
    with the label `shukka-<run-id>`. The instance id goes to local state as
    soon as the API returns it.
 4. **Bootstrap** over ssh (`shukka/bootstrap.sh`): install curl if needed,
-   install Nix with the Determinate installer (`--init none`), link the
-   NVIDIA driver libraries into `/run/opengl-driver/lib` for Nix-built CUDA
-   programs, then `nix run <flake> -- <args>`.
+   arm the watchdog, link the NVIDIA driver libraries into
+   `/run/opengl-driver/lib` for Nix-built CUDA programs, then run the job.
+   In `nix` mode, it installs Nix with the Determinate installer
+   (`--init none`) and runs `nix run <flake> -- <args>`. In `oci` mode, it
+   runs `<entrypoint> <args>`.
 5. **Evaluate remotely.** The client never evaluates or builds the flake, so
    macOS clients work. A local flake directory is tarred, uploaded and run
    as `path:/workspace/shukka/flake#attr`. Remote refs (`github:...`) are
@@ -159,6 +195,10 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
 - An upload of a local flake sends the whole directory (except `.git` and
   `result`), untracked files included. A flake in git normally sees only
   tracked files.
+- **`--deploy oci` is tested on the mock only.** shukka does not build or
+  push the image. The flake can build it with `dockerTools`, but that needs a
+  Linux builder or CI. Use public images only: registry credentials for a
+  private image would reach the host, and hosts get no secrets.
 - Only on-demand instances are supported: no interruptible bids, no
   multi-node, no volumes.
 - One offer is tried. If the create fails, shukka does not fall back to the

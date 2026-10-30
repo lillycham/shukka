@@ -45,8 +45,8 @@ def cmd_run(a: argparse.Namespace) -> int:
         print("shukka: --max-price is required for real runs", file=sys.stderr)
         return 2
     spec = runner.RunSpec(
-        flake=a.flake, args=a.args, constraints=constraints(a), provider=a.provider,
-        image=a.image, identity=a.ssh_key, max_duration=a.max_duration,
+        target=a.target, args=a.args, constraints=constraints(a), provider=a.provider,
+        deploy=a.deploy, entrypoint=a.entrypoint, image=a.image, identity=a.ssh_key, max_duration=a.max_duration,
         ready_timeout=a.ready_timeout, watchdog_grace=a.watchdog_grace,
         heartbeat_timeout=a.heartbeat_timeout, out_dir=Path(a.out),
         yes=a.yes, dry_run=a.dry_run, install_nix=not a.no_install_nix, nix_config=a.nix_config)
@@ -102,13 +102,18 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="shukka", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    r = sub.add_parser("run", help="run a flake app on a rented GPU",
-                       description="Run FLAKE (e.g. github:me/repo#train or ./dir#app) on a rented "
-                                   "GPU. Arguments after -- go to the app.")
-    r.add_argument("flake")
+    r = sub.add_parser("run", help="run a flake app (or an image) on a rented GPU",
+                       description="Run TARGET on a rented GPU. With --deploy nix (the default), "
+                                   "TARGET is a flake app such as github:me/repo#train or ./dir#app. "
+                                   "With --deploy oci, it is an image such as ghcr.io/me/train:v1. "
+                                   "Arguments after -- go to the app.")
+    r.add_argument("target", help="flake app ref (nix) or image ref (oci)")
     r.add_argument("args", nargs="*", help="arguments for the app (put them after --)")
     add_constraints(r)
-    r.add_argument("--image", default=runner.RunSpec.image, help="container image (CUDA base)")
+    r.add_argument("--deploy", choices=["nix", "oci"], default="nix",
+                   help="nix: install Nix and run the flake (default); oci: boot TARGET as the image")
+    r.add_argument("--entrypoint", help="command to run inside the image (required for --deploy oci)")
+    r.add_argument("--image", default=runner.RunSpec.image, help="base image for --deploy nix (CUDA base)")
     r.add_argument("--ssh-key", help="ssh identity file registered with Vast")
     r.add_argument("--max-duration", type=duration, default=3600.0, help="workload time limit (default 1h)")
     r.add_argument("--ready-timeout", type=duration, default=900.0, help="time to wait for boot (default 15m)")
