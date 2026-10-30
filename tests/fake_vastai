@@ -1,0 +1,79 @@
+#!/usr/bin/env python
+"""Fake vastai 1.5.6 CLI (--raw). State: JSON file at $FAKE_VAST_STATE."""
+import json, os, sys
+
+path = os.environ["FAKE_VAST_STATE"]
+argv = sys.argv[1:]
+with open(path + ".calls", "a") as f:
+    f.write(json.dumps(argv) + "\n")
+
+DEFAULT_OFFERS = [
+    {"id": 101, "gpu_name": "RTX 4090", "gpu_ram": 24564, "dph_total": 0.45,
+     "reliability": 0.99, "reliability2": 0.99, "num_gpus": 1},
+    {"id": 102, "gpu_name": "RTX 4090", "gpu_ram": 24564, "dph_total": 0.30,
+     "reliability": 0.995, "reliability2": 0.995, "num_gpus": 1},
+    {"id": 103, "gpu_name": "RTX 3090", "gpu_ram": 24576, "dph_total": 0.20,
+     "reliability": 0.99, "reliability2": 0.99, "num_gpus": 1},
+    {"id": 104, "gpu_name": "RTX 4090", "gpu_ram": 24564, "dph_total": 0.90,
+     "reliability": 0.99, "reliability2": 0.99, "num_gpus": 1},
+    {"id": 105, "gpu_name": "RTX 4090", "gpu_ram": 24564, "dph_total": 0.25,
+     "reliability": 0.80, "reliability2": 0.80, "num_gpus": 1},
+]
+
+
+def load():
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"offers": DEFAULT_OFFERS, "instances": [], "next_id": 5000}
+
+
+def save(st):
+    with open(path, "w") as f:
+        json.dump(st, f)
+
+
+st = load()
+cmd = argv[:2]
+if os.environ.get("FAKE_VAST_FAIL") == "auth":
+    print("Failed with error 401: bad key")
+elif cmd == ["search", "offers"]:
+    print(json.dumps(st.get("offers", DEFAULT_OFFERS)))
+elif cmd == ["create", "instance"]:
+    opts = {}
+    rest = argv[3:]
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--ssh", "--direct", "--raw"):
+            opts[a] = True
+            i += 1
+        else:
+            opts[a] = rest[i + 1]
+            i += 2
+    iid = st["next_id"]
+    st["next_id"] += 1
+    st["instances"].append({
+        "id": iid, "actual_status": "running", "label": opts.get("--label"),
+        "ssh_host": "ssh7.vast.ai", "ssh_port": 12000 + iid % 1000,
+        "public_ipaddr": "203.0.113.7 ",
+        "ports": {"22/tcp": [{"HostIp": "0.0.0.0", "HostPort": "40022"}]},
+    })
+    save(st)
+    print(json.dumps({"success": True, "new_contract": iid}))
+elif cmd == ["show", "instances"]:
+    print(json.dumps(st["instances"]))
+elif cmd == ["destroy", "instance"]:
+    if os.environ.get("FAKE_VAST_FAIL") == "destroy":
+        print("Failed with error 500: oops")
+    else:
+        iid = int(argv[2])
+        if any(i["id"] == iid for i in st["instances"]):
+            st["instances"] = [i for i in st["instances"] if i["id"] != iid]
+            save(st)
+            print(json.dumps({"success": True}))
+        else:
+            print("Failed with error 404: no such instance")
+else:
+    print("Failed with error 400: unknown command")

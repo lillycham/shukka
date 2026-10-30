@@ -1,0 +1,4 @@
+shukka-out/
+result
+__pycache__/
+*.pyc

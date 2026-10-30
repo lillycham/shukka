@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for nix in the smoke tests: `nix run path:DIR#attr -- args`
+# runs DIR/run.sh directly, so no evaluation or download happens.
+case "${1:-}" in
+  --version) echo "nix (shukka test stub)"; exit 0 ;;
+  run)
+    ref="$2"; shift 2
+    [ "${1:-}" = "--" ] && shift
+    dir="${ref%%#*}"; dir="${dir#path:}"
+    exec bash "$dir/run.sh" "$@" ;;
+esac
+echo "stub nix: unsupported: $*" >&2
+exit 64

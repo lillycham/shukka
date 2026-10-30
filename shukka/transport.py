@@ -1,0 +1,200 @@
+"""How commands reach the instance.
+
+A transport only has to turn a shell command into an argv (`ssh host cmd`,
+or `bash -c cmd` for LocalTransport). Upload, download and the detached run
+with log streaming are built on that, so the mock path exercises the same
+code as the real one.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import IO, Callable
+
+
+class TransportError(RuntimeError):
+    pass
+
+
+class Transport:
+    work: str  # remote work directory
+
+    def argv(self, cmd: str) -> list[str]:
+        raise NotImplementedError
+
+    def exec(self, cmd: str, *, input: bytes | None = None, timeout: float = 120) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(self.argv(cmd), input=input, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            raise TransportError(f"remote command timed out after {timeout}s: {cmd[:80]}") from e
+
+    def check(self, cmd: str, **kw) -> bytes:
+        p = self.exec(cmd, **kw)
+        if p.returncode != 0:
+            raise TransportError(f"remote command failed ({p.returncode}): {cmd[:80]}\n"
+                                 f"{p.stderr.decode(errors='replace')[-1000:]}")
+        return p.stdout
+
+    def wait_reachable(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        last = ""
+        while time.monotonic() < deadline:
+            try:
+                p = self.exec("true", timeout=30)
+                if p.returncode == 0:
+                    return
+                last = p.stderr.decode(errors="replace").strip()
+            except TransportError as e:
+                last = str(e)
+            time.sleep(5)
+        raise TransportError(f"instance not reachable after {timeout:.0f}s: {last[-300:]}")
+
+    def put_file(self, remote: str, data: bytes, mode: str = "644") -> None:
+        q = shlex.quote(remote)
+        self.check(f"mkdir -p \"$(dirname {q})\" && cat > {q} && chmod {mode} {q}", input=data)
+
+    def upload_dir(self, local: Path, remote: str, timeout: float = 600) -> None:
+        tar = subprocess.Popen(["tar", "-C", str(local), "--exclude", "./.git", "--exclude", "./result",
+                                "-czf", "-", "."], stdout=subprocess.PIPE)
+        q = shlex.quote(remote)
+        try:
+            p = subprocess.run(self.argv(f"mkdir -p {q} && tar -C {q} -xzf -"), stdin=tar.stdout,
+                               capture_output=True, timeout=timeout)
+        finally:
+            tar.stdout.close()
+            tar.wait()
+        if tar.returncode != 0 or p.returncode != 0:
+            raise TransportError(f"upload failed: {p.stderr.decode(errors='replace')[-500:]}")
+
+    def download_dir(self, remote: str, local: Path, timeout: float = 1800) -> None:
+        local.mkdir(parents=True, exist_ok=True)
+        q = shlex.quote(remote)
+        src = subprocess.Popen(self.argv(f"test -d {q} && tar -C {q} -czf - ."),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            untar = subprocess.run(["tar", "-C", str(local), "-xzf", "-"], stdin=src.stdout,
+                                   capture_output=True, timeout=timeout)
+        finally:
+            src.stdout.close()
+            src.wait()
+        if src.returncode != 0 or untar.returncode != 0:
+            raise TransportError(f"download failed: {src.stderr.read().decode(errors='replace')[-500:]}"
+                                 f"{untar.stderr.decode(errors='replace')[-500:]}")
+
+    def start_detached(self, script: str) -> None:
+        """Run `script` (a path relative to work) detached, logging to run.log."""
+        w = shlex.quote(self.work)
+        # `cd` must not be part of the backgrounded list, or $! is a subshell.
+        self.check(f"cd {w} || exit 1; rm -f exit_code; "
+                   f"nohup bash {shlex.quote(script)} > run.log 2>&1 < /dev/null & echo $! > pid")
+
+    def exit_code(self) -> int | None:
+        p = self.exec(f"cat {shlex.quote(self.work)}/exit_code 2>/dev/null", timeout=60)
+        out = p.stdout.decode().strip()
+        return int(out) if p.returncode == 0 and out.lstrip("-").isdigit() else None
+
+    def kill_detached(self) -> None:
+        w = shlex.quote(self.work)
+        self.exec(f"kill -TERM $(cat {w}/pid) 2>/dev/null; true", timeout=30)
+
+    def stream_until_done(self, sink: Callable[[bytes], None], *, deadline: float,
+                          reconnects: int = 20) -> int:
+        """Stream run.log until exit_code appears. Survives dropped connections.
+
+        Returns the workload's exit code. Raises TimeoutError at the deadline.
+        """
+        offset = 0
+        w = shlex.quote(self.work)
+        failures = 0
+        while True:
+            cmd = (f"cd {w} || exit 1; tail -c +{offset + 1} -F run.log 2>/dev/null & T=$!; "
+                   f"while [ ! -f exit_code ]; do sleep 1; done; sleep 1; kill $T 2>/dev/null; true")
+            # Own process group, so a kill also reaches children (local tail)
+            # that would otherwise keep the pipe open.
+            proc = subprocess.Popen(self.argv(cmd), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    start_new_session=True)
+
+            def kill_group(p=proc) -> None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+            timer = threading.Timer(max(0.0, deadline - time.monotonic()), kill_group)
+            timer.start()
+            try:
+                assert proc.stdout is not None
+                for chunk in iter(lambda: proc.stdout.read1(65536), b""):
+                    offset += len(chunk)
+                    sink(chunk)
+                proc.wait()
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    kill_group()
+                    proc.wait()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("workload exceeded --max-duration")
+            rc = self.exit_code()
+            if rc is not None:
+                return rc
+            failures += 1
+            if failures > reconnects:
+                raise TransportError("lost connection to instance too many times")
+            sys.stderr.write(f"[shukka] log stream dropped (ssh rc={proc.returncode}); reconnecting\n")
+            time.sleep(min(30, 2 * failures))
+
+
+class SSHTransport(Transport):
+    def __init__(self, host: str, port: int, *, user: str = "root", identity: str | None = None,
+                 work: str = "/workspace/shukka") -> None:
+        self.host, self.port, self.user, self.identity, self.work = host, port, user, identity, work
+
+    def argv(self, cmd: str) -> list[str]:
+        a = ["ssh", "-p", str(self.port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+             "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR"]
+        if self.identity:
+            a += ["-i", self.identity]
+        return a + [f"{self.user}@{self.host}", cmd]
+
+    def describe(self) -> str:
+        return f"ssh -p {self.port} {self.user}@{self.host}"
+
+
+class LocalTransport(Transport):
+    """Runs 'remote' commands with local bash in a scratch directory."""
+
+    def __init__(self, work: str, env: dict[str, str] | None = None) -> None:
+        self.work = work
+        self.env = env
+        Path(work).mkdir(parents=True, exist_ok=True)
+
+    def argv(self, cmd: str) -> list[str]:
+        if self.env:
+            prefix = " ".join(f"export {k}={shlex.quote(v)};" for k, v in self.env.items())
+            cmd = f"{prefix} {cmd}"
+        return ["bash", "-c", cmd]
+
+    def describe(self) -> str:
+        return f"local bash in {self.work}"
+
+
+def tee(path: Path, out: IO[bytes] | None = None) -> tuple[Callable[[bytes], None], Callable[[], None]]:
+    f = open(path, "ab")
+    out = out or sys.stdout.buffer
+
+    def sink(b: bytes) -> None:
+        f.write(b)
+        f.flush()
+        out.write(b)
+        out.flush()
+
+    return sink, f.close

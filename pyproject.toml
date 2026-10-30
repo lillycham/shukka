@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shukka"
+version = "0.1.0"
+description = "Run Nix flake apps on rented Vast.ai GPUs"
+requires-python = ">=3.10"
+
+[project.scripts]
+shukka = "shukka.cli:main"
+
+[tool.setuptools]
+packages = ["shukka"]
+
+[tool.setuptools.package-data]
+shukka = ["bootstrap.sh"]
