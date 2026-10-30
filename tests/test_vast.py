@@ -54,7 +54,7 @@ def quiet():
 
 class QueryTest(unittest.TestCase):
     def test_query(self) -> None:
-        q = VastProvider.query(Constraints(gpu_name="RTX 4090", min_vram_gb=24,
+        q = VastProvider.query(Constraints(gpu_names=["RTX 4090"], min_vram_gb=24,
                                            max_price=0.5, min_reliability=0.98))
         for part in ["rentable=true", "num_gpus>=1", "disk_space>=40", "verified=true",
                      "gpu_name=RTX_4090", "gpu_ram>=24", "dph_total<=0.5",
@@ -69,7 +69,7 @@ class QueryTest(unittest.TestCase):
 
 class ProviderTest(Base):
     def test_search_filters_and_sorts(self) -> None:
-        offers = self.p.search(Constraints(gpu_name="RTX_4090", min_vram_gb=23,
+        offers = self.p.search(Constraints(gpu_names=["RTX_4090"], min_vram_gb=23,
                                            max_price=0.5, min_reliability=0.98))
         self.assertEqual([o.id for o in offers], ["102", "101"])  # cheapest first
         self.assertAlmostEqual(offers[0].vram_gb, 24564 / 1000)
@@ -80,7 +80,7 @@ class ProviderTest(Base):
         # BUG: a real 24 GB RTX 4090 reports gpu_ram=24564 MB; dividing by 1024
         # gives 23.99 GB, so min_vram_gb=24 wrongly rejects it. Vast's own query
         # treats gpu_ram in decimal GB (MB / 1000). Fix: use `/ 1000` in parse_offer.
-        offers = self.p.search(Constraints(gpu_name="RTX_4090", min_vram_gb=24))
+        offers = self.p.search(Constraints(gpu_names=["RTX_4090"], min_vram_gb=24))
         self.assertTrue(offers)
 
     def test_search_excludes_by_client_side_filter(self) -> None:

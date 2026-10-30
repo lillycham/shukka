@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
@@ -12,7 +12,7 @@ class ProviderError(RuntimeError):
 
 @dataclass
 class Constraints:
-    gpu_name: str | None = None  # e.g. "RTX_4090" (Vast writes spaces as _)
+    gpu_names: list[str] = field(default_factory=list)  # allow-list, e.g. ["RTX_4090"]; [] = any
     min_vram_gb: float | None = None
     max_price: float | None = None  # USD per hour, total
     min_reliability: float | None = None  # 0..1
@@ -72,10 +72,15 @@ class Provider(Protocol):
         """Destroy the instance. Must succeed if it is already gone."""
 
 
+def gpu_key(name: str) -> str:
+    """Vast writes "RTX 4090" as RTX_4090 in queries; compare names in one form."""
+    return name.replace(" ", "_").lower()
+
+
 def filter_and_sort(offers: list[Offer], c: Constraints) -> list[Offer]:
     """Apply constraints client-side too, so a loose server query is safe."""
     def ok(o: Offer) -> bool:
-        if c.gpu_name and o.gpu_name.replace(" ", "_").lower() != c.gpu_name.replace(" ", "_").lower():
+        if c.gpu_names and gpu_key(o.gpu_name) not in {gpu_key(n) for n in c.gpu_names}:
             return False
         if c.min_vram_gb is not None and o.vram_gb < c.min_vram_gb:
             return False

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests" / "fixtures" / "app"
 STUB = ROOT / "tests" / "stub"
 REAL_NIX = os.environ.get("SHUKKA_E2E_REAL_NIX") == "1"
+CLIENT_NIX = shutil.which("nix")  # looked up before the stub goes on PATH
 
 
 class E2E(unittest.TestCase):
@@ -139,6 +141,47 @@ class E2E(unittest.TestCase):
         p = self.shukka(*self.oci_args())
         self.assertEqual(p.returncode, 1)
         self.assertIn("needs --entrypoint", p.stderr)
+        self.assertEqual(self.instances(), {})
+
+    def job_flake(self, job_nix: str) -> Path:
+        d = self.tmp / "jobflake"
+        d.mkdir(exist_ok=True)
+        (d / "flake.nix").write_text("{ outputs = _: { shukkaJobs = " + job_nix + "; }; }\n")
+        shutil.copy(FIXTURE / "run.sh", d / "run.sh")
+        return d
+
+    def policy(self, d: dict) -> None:
+        f = self.tmp / "policy.json"
+        f.write_text(json.dumps(d))
+        self.env["SHUKKA_POLICY"] = str(f)
+
+    @unittest.skipUnless(CLIENT_NIX and not REAL_NIX, "needs a real client nix; the job flake has no real app")
+    def test_job_from_flake_output_meets_policy(self) -> None:
+        self.env["SHUKKA_CLIENT_NIX"] = CLIENT_NIX
+        d = self.job_flake('{ train = { app = "train"; args = [ "from-job" ]; '
+                           'gpu = { minVram = 20; models = [ "RTX_4090" "RTX_3090" ]; }; maxDuration = "10m"; }; }')
+        # Policy: RTX_4090 only and reliable hosts. The job allows the cheaper
+        # 3090 (offer 102), but the meet must not.
+        self.policy({"maxPrice": 0.5, "minReliability": 0.98, "providers": ["mock"],
+                     "gpu": {"models": ["RTX_4090"]}})
+        p = self.shukka("run", "--job", f"{d}#train", "--", "extra")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("job train: nix", p.stderr)
+        [r] = self.runs()
+        self.assertEqual(r["offer"]["id"], "101")
+        self.assertEqual((Path(r["artifacts_dir"]) / "result.txt").read_text().strip(),
+                         "args: from-job extra")
+        self.assert_clean()
+
+    @unittest.skipUnless(CLIENT_NIX and not REAL_NIX, "needs a real client nix; the job flake has no real app")
+    def test_job_and_policy_with_nothing_in_common_rent_nothing(self) -> None:
+        self.env["SHUKKA_CLIENT_NIX"] = CLIENT_NIX
+        d = self.job_flake('{ big = { app = "train"; gpu.models = [ "A100_SXM4" ]; }; }')
+        self.policy({"maxPrice": 0.5, "providers": ["mock"], "gpu": {"models": ["RTX_3090"]}})
+        p = self.shukka("run", "--job", f"{d}#big")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("no common gpu models", p.stderr)
+        self.assertEqual(self.runs(), [])
         self.assertEqual(self.instances(), {})
 
     def test_no_matching_offer(self) -> None:

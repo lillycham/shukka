@@ -48,6 +48,49 @@ python -m shukka run ghcr.io/me/train:v1 --deploy oci --entrypoint /bin/train \
   --gpu RTX_4090 --max-price 0.6 -- --epochs 3
 ```
 
+## Jobs as flake outputs
+
+A job is plain data in your flake. `nix eval --json` reads it purely, on
+any client system, and the flake needs no shukka input:
+
+```nix
+shukkaJobs.train = {
+  app = "train";                       # apps.<system>.train of this flake
+  # or: image = "ghcr.io/me/train:v1"; entrypoint = [ "/bin/train" ];
+  args = [ "--epochs" "3" ];
+  gpu = { count = 1; minVram = 24; models = [ "RTX_4090" "A100_SXM4" ]; minCuda = 12.8; };
+  disk = 40;
+  maxDuration = "2h";
+};
+```
+
+```bash
+python -m shukka run --job .#train -- --extra-arg
+```
+
+A job says what it needs. What to pay for it is **policy**, and each user
+has their own (`$XDG_CONFIG_HOME/shukka/policy.nix` or `policy.json`, or
+`--policy FILE`):
+
+```nix
+{ maxPrice = 0.4; minReliability = 0.98; providers = [ "vast" ];
+  gpu.models = [ "RTX_4090" "RTX_3090" ]; maxDuration = "1h"; verifiedOnly = true; }
+```
+
+The job, the policy and the CLI flags you type are layers. shukka may rent
+only an offer that every layer accepts, so the layers combine by a meet:
+
+- Lower bounds (VRAM, CUDA, GPU count, disk, reliability) take the maximum.
+- Upper bounds (price, duration) take the minimum.
+- Allow-lists (GPU models, providers) intersect.
+- `verifiedOnly` holds if any layer sets it.
+
+A policy can narrow a job but never widen it, and the order of layers does
+not matter. If the allow-lists have nothing in common, shukka stops before
+it rents. Price, reliability, providers and trust are policy keys, and a job
+that sets them is rejected. Unknown keys are errors in both files, so a typo
+cannot silently drop a limit. `examples/cuda-check` has a complete job.
+
 ## Architecture
 
 ```
@@ -198,6 +241,10 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
 - An upload of a local flake sends the whole directory (except `.git` and
   `result`), untracked files included. A flake in git normally sees only
   tracked files.
+- **Job mode is tested on the mock only.** For a `app` job, the instance
+  still evaluates the flake (`nix run <flake>#<app>`). Shipping the
+  evaluated derivation instead (`nix copy --derivation`) is not done yet.
+  Then the instance would build exactly what the client evaluated.
 - **shukka does not build or push OCI images.** The flake can build it with `dockerTools`, but that needs a
   Linux builder or CI. Use public images only: registry credentials for a
   private image would reach the host, and hosts get no secrets.

@@ -66,8 +66,9 @@ class VastProvider:
         q = ["rentable=true", f"num_gpus>={c.num_gpus}", f"disk_space>={c.disk_gb}"]
         if c.verified:
             q.append("verified=true")
-        if c.gpu_name:
-            q.append(f"gpu_name={c.gpu_name.replace(' ', '_')}")
+        # One model goes into the query; an allow-list is filtered client-side.
+        if len(c.gpu_names) == 1:
+            q.append(f"gpu_name={c.gpu_names[0].replace(' ', '_')}")
         if c.min_vram_gb is not None:
             q.append(f"gpu_ram>={c.min_vram_gb:g}")
         if c.max_price is not None:

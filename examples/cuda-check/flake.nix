@@ -38,5 +38,20 @@
     in {
       packages.${system}.default = vecadd;
       apps.${system}.default = { type = "app"; program = "${app}"; };
+
+      # `shukka run --job ./examples/cuda-check#cuda-check`: what the job
+      # needs. What to pay for it is your own policy file.
+      shukkaJobs.cuda-check = {
+        app = "default";
+        gpu = {
+          minVram = 8;
+          minCuda = 12.8;  # cudaPackages_12_8 above
+          # The binary has code for sm_75, sm_86 and sm_89.
+          models = [ "RTX_2080_Ti" "RTX_3060" "RTX_3070" "RTX_3080" "RTX_3090"
+                     "RTX_4060_Ti" "RTX_4070" "RTX_4080" "RTX_4090" "A10" "L4" ];
+        };
+        disk = 30;
+        maxDuration = "30m";
+      };
     };
 }
