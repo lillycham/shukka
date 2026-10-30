@@ -14,6 +14,8 @@ results on Vast.ai, 2026-10-30, all on RTX 3060 hosts at about $0.055/h:
   3 minutes and the on-instance part took 70 s.
 - The client was killed with SIGKILL during the workload. The on-instance
   watchdog destroyed the instance 292 s later, on a 300 s timer.
+- The same test with `--heartbeat-timeout 1m`: the instance destroyed
+  itself 69 s after the SIGKILL.
 
 ## Quick start
 
@@ -135,9 +137,7 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
   `new_contract`, and `destroy instance` asks `[y/N]` unless it gets `--yes`.
   Other quirks can exist. Keep `--max-duration` short and watch the Vast
   console for the first runs of a new workload.
-- **The heartbeat watchdog is tested on the mock only.** The fixed-timer
-  self-destroy is verified on Vast, and the heartbeat uses the same destroy
-  call. The watchdog uses the `CONTAINER_ID` and `CONTAINER_API_KEY` that
+- **The watchdog depends on the onstart hook.** It uses the `CONTAINER_ID` and `CONTAINER_API_KEY` that
   Vast injects. An onstart hook saves them, because ssh sessions may not
   inherit them. If the onstart hook does not run, there is no watchdog;
   the log then has no "watchdog armed" line.
