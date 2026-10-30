@@ -47,7 +47,8 @@ def cmd_run(a: argparse.Namespace) -> int:
     spec = runner.RunSpec(
         flake=a.flake, args=a.args, constraints=constraints(a), provider=a.provider,
         image=a.image, identity=a.ssh_key, max_duration=a.max_duration,
-        ready_timeout=a.ready_timeout, watchdog_grace=a.watchdog_grace, out_dir=Path(a.out),
+        ready_timeout=a.ready_timeout, watchdog_grace=a.watchdog_grace,
+        heartbeat_timeout=a.heartbeat_timeout, out_dir=Path(a.out),
         yes=a.yes, dry_run=a.dry_run, install_nix=not a.no_install_nix, nix_config=a.nix_config)
     return runner.run(spec)
 
@@ -112,7 +113,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--max-duration", type=duration, default=3600.0, help="workload time limit (default 1h)")
     r.add_argument("--ready-timeout", type=duration, default=900.0, help="time to wait for boot (default 15m)")
     r.add_argument("--watchdog-grace", type=duration, default=900.0,
-                   help="extra time before the on-instance watchdog self-destructs (default 15m)")
+                   help="extra time after --max-duration before the on-instance watchdog "
+                        "self-destructs (default 15m)")
+    r.add_argument("--heartbeat-timeout", type=duration, default=600.0,
+                   help="the instance destroys itself if the client is silent this long "
+                        "(default 10m, 0 = off)")
     r.add_argument("--out", default="shukka-out", help="local artifact directory (default ./shukka-out)")
     r.add_argument("--nix-config", default="", help="extra nix.conf lines for the instance")
     r.add_argument("--no-install-nix", action="store_true", help="fail if the image has no Nix")

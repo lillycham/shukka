@@ -100,6 +100,15 @@ class Transport:
         out = p.stdout.decode().strip()
         return int(out) if p.returncode == 0 and out.lstrip("-").isdigit() else None
 
+    def detached_dead(self) -> bool:
+        """True only if we reached the instance and the bootstrap is gone."""
+        try:
+            p = self.exec(f"kill -0 \"$(cat {shlex.quote(self.work)}/pid)\" 2>/dev/null && echo alive || echo dead",
+                          timeout=60)
+        except TransportError:
+            return False
+        return p.returncode == 0 and p.stdout.decode().strip() == "dead"
+
     def kill_detached(self) -> None:
         w = shlex.quote(self.work)
         self.exec(f"kill -TERM $(cat {w}/pid) 2>/dev/null; true", timeout=30)
@@ -114,8 +123,11 @@ class Transport:
         w = shlex.quote(self.work)
         failures = 0
         while True:
+            # Stop waiting if the bootstrap dies without an exit code too
+            # (an OOM kill, or a destroyed mock instance).
             cmd = (f"cd {w} || exit 1; tail -c +{offset + 1} -F run.log 2>/dev/null & T=$!; "
-                   f"while [ ! -f exit_code ]; do sleep 1; done; sleep 1; kill $T 2>/dev/null; true")
+                   f"while [ ! -f exit_code ] && kill -0 \"$(cat pid)\" 2>/dev/null; do sleep 1; done; "
+                   f"sleep 1; kill $T 2>/dev/null; true")
             # Own process group, so a kill also reaches children (local tail)
             # that would otherwise keep the pipe open.
             proc = subprocess.Popen(self.argv(cmd), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -145,11 +157,37 @@ class Transport:
             rc = self.exit_code()
             if rc is not None:
                 return rc
+            if self.detached_dead():
+                raise TransportError("the workload process died without an exit code "
+                                     "(killed, out of memory, or the instance stopped)")
             failures += 1
             if failures > reconnects:
                 raise TransportError("lost connection to instance too many times")
             sys.stderr.write(f"[shukka] log stream dropped (ssh rc={proc.returncode}); reconnecting\n")
             time.sleep(min(30, 2 * failures))
+
+
+class Heartbeat(threading.Thread):
+    """Touches $work/heartbeat so the remote watchdog knows the client lives.
+
+    Failures are ignored: a missed beat or two is what the timeout is for.
+    """
+
+    def __init__(self, transport: Transport, interval: float) -> None:
+        super().__init__(daemon=True, name="shukka-heartbeat")
+        self.transport, self.interval = transport, interval
+        self._stop_event = threading.Event()
+
+    def run(self) -> None:
+        cmd = f"touch {shlex.quote(self.transport.work)}/heartbeat"
+        while not self._stop_event.wait(self.interval):
+            try:
+                self.transport.exec(cmd, timeout=max(5.0, self.interval))
+            except TransportError:
+                pass
+
+    def stop(self) -> None:
+        self._stop_event.set()
 
 
 class SSHTransport(Transport):

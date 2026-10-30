@@ -87,9 +87,17 @@ successful workload, 4 for no confirmation, and 130 for an interrupt.
   - It sweeps the account for `shukka-*` instances. If such an instance has
     no local state (for example, it is from another machine), cleanup reports
     it as an ORPHAN and exits 1. Add `--orphans` to destroy those instances.
-- On the instance, a watchdog (verified live) destroys the instance
-  after `--max-duration` plus `--watchdog-grace` (default 15 min). This
-  covers a client that dies and never comes back.
+- On the instance, a watchdog destroys the instance in two cases:
+  - The client sends no heartbeat for `--heartbeat-timeout` (default
+    10 min; 0 turns it off). The client touches `heartbeat` on the instance
+    about every 30 s, until it starts to destroy the instance. A SIGKILL, a
+    laptop that sleeps or a lost network all stop the heartbeat.
+  - The hard cap is reached: `--max-duration` plus `--watchdog-grace`
+    (default 15 min).
+  The self-destroy uses Vast's per-instance key. A live test confirmed that
+  this key can destroy its own instance.
+- If the bootstrap process dies without an exit code (for example, an OOM
+  kill), the client stops the wait, reports it, and destroys the instance.
 - `shukka list [--active]` and `shukka status [run-id]` show the state.
 
 ## Testing
@@ -105,8 +113,12 @@ nix build   # also runs the tests
   with local bash, and a stub `nix` runs the fixture app.
   - It covers: success with log and artifacts, dry run, no offer, workload
     failure, the `--max-duration` limit, SIGTERM and SIGINT, SIGKILL
-    followed by `cleanup`, a lost create response, a ready timeout, a
-    transient destroy failure, the orphan sweep, and the confirmation rule.
+    followed by `cleanup`, the heartbeat watchdog after a SIGKILL, a
+    heartbeat that keeps a live run alive, a killed bootstrap, a lost
+    create response, a ready timeout, a transient destroy failure, the
+    orphan sweep, and the confirmation rule.
+  - `SHUKKA_WATCHDOG_CMD` replaces the Vast self-destroy command. The
+    heartbeat tests use it to destroy the mock instance.
   - `SHUKKA_E2E_REAL_NIX=1` runs it with the real local `nix`, which evaluates
     the fixture flake.
 - `tests/test_vast.py` tests `VastProvider` against `tests/fake_vastai`. The
@@ -118,17 +130,17 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
 
 ## Limitations and unfinished work
 
-- **One real run only.** The live run found two CLI quirks that are now
+- **Few real runs.** The live runs found two CLI quirks that are now
   handled: `create instance` can return `success: false` with a valid
   `new_contract`, and `destroy instance` asks `[y/N]` unless it gets `--yes`.
   Other quirks can exist. Keep `--max-duration` short and watch the Vast
   console for the first runs of a new workload.
-- **The watchdog fires only on a fixed timer.** It uses the `CONTAINER_ID`
-  and `CONTAINER_API_KEY` that Vast injects, and a live test confirmed that
-  this key can destroy its own instance. An onstart hook saves the variables,
-  because ssh sessions may not inherit them. The timer is `--max-duration`
-  plus `--watchdog-grace`, so after a SIGKILL the instance bills until then.
-  A heartbeat would shorten this; it is not implemented.
+- **The heartbeat watchdog is tested on the mock only.** The fixed-timer
+  self-destroy is verified on Vast, and the heartbeat uses the same destroy
+  call. The watchdog uses the `CONTAINER_ID` and `CONTAINER_API_KEY` that
+  Vast injects. An onstart hook saves them, because ssh sessions may not
+  inherit them. If the onstart hook does not run, there is no watchdog;
+  the log then has no "watchdog armed" line.
 - The Nix install runs on every run (about 1–2 min). There is no image with
   Nix built in, and no persistent store or binary cache. To add a CUDA cache,
   use `--nix-config 'extra-substituters = https://cache.nixos-cuda.org'`
@@ -156,5 +168,6 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
 - The `ssh` host key is accepted on first use (`accept-new`), and host keys
   are remembered in `~/.ssh/known_hosts`. Vast reuses host and port pairs,
   so a reused pair can cause a host key mismatch.
-- If a run is killed with SIGKILL, it holds its instance until you run
-  `shukka cleanup` (or until the watchdog fires).
+- If a run is killed with SIGKILL, it holds its instance until the
+  heartbeat watchdog fires (10 min by default) or you run `shukka cleanup`.
+  The local state stays "running" until `shukka cleanup` runs.

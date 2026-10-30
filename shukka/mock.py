@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 from pathlib import Path
 
 from . import state
@@ -87,7 +88,33 @@ class MockProvider:
             raise ProviderError("mock: destroy failed (transient)")
         d["instances"].pop(str(instance_id), None)
         self._save(d)
+        _stop_remote(str(instance_id))
+
+
+def _stop_remote(instance_id: str) -> None:
+    """Like a real destroy stopping the container: end its processes."""
+    work = state.state_dir() / "mock-remote" / instance_id
+    me = {os.getpid(), os.getppid()}
+    for name in ("pid", "watchdog.pid"):
+        try:
+            pid = int((work / name).read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if pid in me:
+            continue
+        # The bootstrap's TERM trap stops the workload it waits on.
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def mock_account_path() -> Path:
     return state.state_dir() / "mock-account.json"
+
+
+if __name__ == "__main__":
+    # `python -m shukka.mock ID` destroys a mock instance; the watchdog
+    # tests use it as SHUKKA_WATCHDOG_CMD.
+    import sys
+    MockProvider().destroy(sys.argv[1])

@@ -125,6 +125,14 @@ class E2E(unittest.TestCase):
         self.assertTrue((Path(r["artifacts_dir"]) / "result.txt").exists())
         self.assert_clean()
 
+    @unittest.skipIf(REAL_NIX, "the stub makes the bootstrap the workload's parent")
+    def test_bootstrap_killed_without_exit_code(self) -> None:
+        p = self.shukka(*self.run_args("diebootstrap"), timeout=60)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("died without an exit code", p.stderr)
+        self.assertEqual(self.runs()[0]["phase"], "destroyed")
+        self.assert_clean()
+
     def test_max_duration_kills_and_destroys(self) -> None:
         p = self.shukka(*self.run_args("sleep", "30", opts=("--max-duration", "2s")))
         self.assertEqual(p.returncode, 1, p.stderr)
@@ -169,6 +177,40 @@ class E2E(unittest.TestCase):
                          "destroyed")
         c2 = self.shukka("cleanup", "--provider", "mock")
         self.assertEqual(c2.returncode, 0, c2.stderr)
+
+    def watchdog_env(self) -> dict:
+        # Stand-in for Vast's self-destroy: the watchdog destroys its mock instance.
+        return {"SHUKKA_WATCHDOG_CMD": f'"{sys.executable}" -m shukka.mock "$SHUKKA_INSTANCE_ID"'}
+
+    def test_heartbeat_watchdog_destroys_after_sigkill(self) -> None:
+        self.env.update(self.watchdog_env())
+        proc = self.popen(*self.run_args("sleep", "60", opts=("--heartbeat-timeout", "3s")))
+        self.wait_log("sleeping 60s")
+        self.assertEqual(len(self.instances()), 1)
+        proc.kill()
+        proc.communicate(timeout=30)
+        killed = time.monotonic()
+        while self.instances() and time.monotonic() - killed < 20:
+            time.sleep(0.2)
+        self.assert_clean()
+        # Heartbeat timeout is 3s; allow for the poll interval and slow CI.
+        self.assertLess(time.monotonic() - killed, 15)
+        [wd] = (self.state / "mock-remote").glob("*/watchdog.log")
+        self.assertIn("no client heartbeat for 3s", wd.read_text())
+        # The client's cleanup finds the instance already gone.
+        c = self.shukka("cleanup", "--provider", "mock")
+        self.assertEqual(c.returncode, 0, c.stderr)
+        self.assertEqual(self.runs()[0]["phase"], "destroyed")
+
+    def test_heartbeat_keeps_a_live_client_running(self) -> None:
+        self.env.update(self.watchdog_env())
+        p = self.shukka(*self.run_args("sleep", "8", opts=("--heartbeat-timeout", "4s")))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("watchdog armed: heartbeat timeout 4s", p.stdout)
+        self.assertIn("woke up", p.stdout)
+        [wd] = (self.state / "mock-remote").glob("*/watchdog.log")
+        self.assertNotIn("destroying", wd.read_text())
+        self.assert_clean()
 
     def test_lost_create_response_still_destroys(self) -> None:
         p = self.shukka(*self.run_args(), extra_env={"SHUKKA_MOCK_FAIL": "create"})

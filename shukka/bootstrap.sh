@@ -7,7 +7,10 @@
 #   SHUKKA_ARGS_FILE    file with NUL-separated arguments for the app
 #   SHUKKA_NIX_CONFIG   extra nix.conf lines
 #   SHUKKA_INSTALL_NIX  1 to install Nix if it is missing
-#   SHUKKA_WATCHDOG_S   seconds after which the instance tries to destroy itself
+#   SHUKKA_WATCHDOG_S   hard cap: seconds after which the instance destroys itself
+#   SHUKKA_HEARTBEAT_TIMEOUT_S  destroy if $W/heartbeat is this stale (0 = off)
+#   SHUKKA_WATCHDOG_CMD optional command that replaces the Vast self-destroy
+#   SHUKKA_INSTANCE_ID  the provider's instance id
 
 set -uo pipefail
 W="$(cd "$(dirname "$0")" && pwd)"
@@ -39,16 +42,45 @@ if [ ${#need_pkgs[@]} -gt 0 ] && command -v apt-get >/dev/null && ! command -v n
     || { log "apt-get failed"; finish 90; }
 fi
 
-# Best-effort dead-man switch: if the client vanishes, the instance tries to
-# destroy itself through the Vast API with its own restricted key.
-if [ -n "${SHUKKA_WATCHDOG_S:-}" ] && [ -n "${CONTAINER_API_KEY:-}" ] && [ -n "${CONTAINER_ID:-}" ]; then
-  (
-    sleep "$SHUKKA_WATCHDOG_S"
-    echo "[shukka] watchdog fired after ${SHUKKA_WATCHDOG_S}s; destroying instance $CONTAINER_ID"
+# Dead-man switch: the instance destroys itself when the client's heartbeat
+# goes stale (SHUKKA_HEARTBEAT_TIMEOUT_S, 0 = off) or at the hard cap
+# (SHUKKA_WATCHDOG_S). On Vast it uses the instance's own restricted key;
+# SHUKKA_WATCHDOG_CMD replaces that (the mock tests use it).
+self_destroy() {
+  if [ -n "${SHUKKA_WATCHDOG_CMD:-}" ]; then
+    bash -c "$SHUKKA_WATCHDOG_CMD"
+  else
     curl -fsS -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" \
-      "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" || true
+      "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/"
+  fi
+}
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+
+cap=${SHUKKA_WATCHDOG_S:-0}
+hb=${SHUKKA_HEARTBEAT_TIMEOUT_S:-0}
+if { [ -n "${SHUKKA_WATCHDOG_CMD:-}" ] || { [ -n "${CONTAINER_API_KEY:-}" ] && [ -n "${CONTAINER_ID:-}" ]; }; } \
+   && { [ "$cap" -gt 0 ] || [ "$hb" -gt 0 ]; }; then
+  touch "$W/heartbeat"
+  (
+    trap - TERM INT
+    echo "$BASHPID" > "$W/watchdog.pid"
+    start=$(date +%s)
+    poll=15
+    if [ "$hb" -gt 0 ] && [ "$hb" -lt 60 ]; then poll=$(( hb / 4 > 0 ? hb / 4 : 1 )); fi
+    while sleep "$poll"; do
+      now=$(date +%s)
+      if [ "$cap" -gt 0 ] && [ $(( now - start )) -ge "$cap" ]; then
+        reason="hard cap of ${cap}s reached"; break
+      fi
+      # mtime has whole-second resolution, so compare strictly.
+      if [ "$hb" -gt 0 ] && [ $(( now - $(mtime "$W/heartbeat") )) -gt "$hb" ]; then
+        reason="no client heartbeat for ${hb}s"; break
+      fi
+    done
+    echo "[shukka] watchdog: $reason; destroying instance ${SHUKKA_INSTANCE_ID:-${CONTAINER_ID:-?}}"
+    self_destroy || echo "[shukka] watchdog: self-destroy failed"
   ) >> "$W/watchdog.log" 2>&1 &
-  log "watchdog armed: ${SHUKKA_WATCHDOG_S}s"
+  log "watchdog armed: heartbeat timeout ${hb}s, hard cap ${cap}s"
 fi
 
 load_nix() {

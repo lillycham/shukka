@@ -16,7 +16,7 @@ from . import state
 from .mock import MockProvider
 from .provider import Constraints, Instance, Offer, Provider, ProviderError
 from .state import Run
-from .transport import LocalTransport, SSHTransport, Transport, TransportError, tee
+from .transport import Heartbeat, LocalTransport, SSHTransport, Transport, TransportError, tee
 from .vast import VastProvider
 
 EXIT_INFRA = 1
@@ -59,6 +59,7 @@ class RunSpec:
     max_duration: float = 3600
     ready_timeout: float = 900
     watchdog_grace: float = 900
+    heartbeat_timeout: float = 600  # 0 disables the heartbeat check
     out_dir: Path = Path("shukka-out")
     yes: bool = False
     dry_run: bool = False
@@ -206,6 +207,8 @@ def run(spec: RunSpec) -> int:
             transport = transport or getattr(r, "_transport", None)
             if transport is not None and rc != EXIT_INTERRUPTED and r.phase in (state.RUNNING, state.COLLECTING):
                 _collect(spec, r, transport)
+            if (hb := getattr(r, "_heartbeat", None)) is not None:
+                hb.stop()
             ok = destroy_run(r, provider)
     if not ok:
         return rc if rc != 0 else EXIT_DESTROY_FAILED
@@ -263,10 +266,17 @@ def _provision_and_run(spec: RunSpec, provider: Provider, r: Run, offer: Offer) 
         "SHUKKA_NIX_CONFIG": spec.nix_config,
         "SHUKKA_INSTALL_NIX": "1" if spec.install_nix else "0",
         "SHUKKA_WATCHDOG_S": str(int(spec.max_duration + spec.watchdog_grace)),
+        "SHUKKA_HEARTBEAT_TIMEOUT_S": str(int(spec.heartbeat_timeout)),
+        "SHUKKA_WATCHDOG_CMD": os.environ.get("SHUKKA_WATCHDOG_CMD", ""),
+        "SHUKKA_INSTANCE_ID": inst.id,
         "SHUKKA_RUN_ID": r.run_id,
     }), mode="600")
     transport.put_file(f"{transport.work}/bootstrap.sh", bootstrap_script(), mode="755")
 
+    if spec.heartbeat_timeout > 0:
+        hb = Heartbeat(transport, interval=max(1.0, min(30.0, spec.heartbeat_timeout / 3)))
+        hb.start()
+        r._heartbeat = hb  # stopped in run() before destroy
     r.set(state.RUNNING)
     transport.start_detached("bootstrap.sh")
     sink, close = tee(r.log_path)
@@ -293,7 +303,7 @@ def _collect(spec: RunSpec, r: Run, transport: Transport) -> None:
 def _find_by_label(provider: Provider, label: str) -> Instance | None:
     try:
         return next((i for i in provider.list() if i.label == label), None)
-    except ProviderError as e:
+    except Exception as e:
         say(f"could not list instances: {e}")
         return None
 
@@ -323,9 +333,9 @@ def destroy_run(r: Run, provider: Provider, *, attempts: int = 4, verify_s: floa
             provider.destroy(iid)
             err = None
             break
-        except ProviderError as e:
+        except Exception as e:  # any failure must reach the warning below
             err = e
-            say(f"destroy {iid} failed (attempt {n + 1}/{attempts}): {e}")
+            say(f"destroy {iid} failed (attempt {n + 1}/{attempts}): {type(e).__name__}: {e}")
             time.sleep(min(20, 2 ** n))
     if err is None:
         deadline = time.monotonic() + verify_s
@@ -335,7 +345,7 @@ def destroy_run(r: Run, provider: Provider, *, attempts: int = 4, verify_s: floa
                     r.set(state.DESTROYED)
                     say(f"instance {iid} destroyed")
                     return True
-            except ProviderError as e:
+            except Exception as e:
                 err = e
             if time.monotonic() >= deadline:
                 err = err or ProviderError(f"instance {iid} still listed {verify_s:.0f}s after destroy")

@@ -7,5 +7,6 @@ if command -v nvidia-smi >/dev/null; then nvidia-smi -L > "$SHUKKA_OUT/gpus.txt"
 case "${1:-}" in
   fail) echo "failing on purpose" >&2; exit 7 ;;
   sleep) echo "sleeping ${2:-30}s"; sleep "${2:-30}"; echo "woke up" ;;
+  diebootstrap) echo "killing the bootstrap"; kill -9 "$PPID"; sleep 5 ;;
 esac
 echo "workload done"
