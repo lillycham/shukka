@@ -4,10 +4,16 @@ Run a Nix flake app on a rented Vast.ai GPU with one command. shukka rents
 the cheapest matching offer, installs Nix in a CUDA container, runs the app,
 streams its log, downloads its outputs, and destroys the instance.
 
-Status: MVP. The full pipeline is tested against a mock provider. On
-2026-10-30 one real run succeeded on a Vast.ai RTX 3060: boot, Nix install,
-remote flake build, log stream, artifacts and destroy took about 4 minutes
-and cost under one cent.
+Status: MVP. The full pipeline is tested against a mock provider. Live
+results on Vast.ai, 2026-10-30, all on RTX 3060 hosts at about $0.055/h:
+
+- The fixture app ran end to end: boot, Nix install, remote flake build,
+  log stream, artifacts and destroy took about 4 minutes.
+- `examples/cuda-check` built a CUDA 12.8 program with nvcc on the instance
+  and ran a vector add at 346 GB/s with no errors. The whole run took
+  3 minutes and the on-instance part took 70 s.
+- The client was killed with SIGKILL during the workload. The on-instance
+  watchdog destroyed the instance 292 s later, on a 300 s timer.
 
 ## Quick start
 
@@ -81,7 +87,7 @@ successful workload, 4 for no confirmation, and 130 for an interrupt.
   - It sweeps the account for `shukka-*` instances. If such an instance has
     no local state (for example, it is from another machine), cleanup reports
     it as an ORPHAN and exits 1. Add `--orphans` to destroy those instances.
-- On the instance, a best-effort watchdog tries to destroy the instance
+- On the instance, a watchdog (verified live) destroys the instance
   after `--max-duration` plus `--watchdog-grace` (default 15 min). This
   covers a client that dies and never comes back.
 - `shukka list [--active]` and `shukka status [run-id]` show the state.
@@ -117,12 +123,12 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
   `new_contract`, and `destroy instance` asks `[y/N]` unless it gets `--yes`.
   Other quirks can exist. Keep `--max-duration` short and watch the Vast
   console for the first runs of a new workload.
-- **The watchdog is unverified.** It uses the `CONTAINER_ID` and
-  `CONTAINER_API_KEY` that Vast injects. The live run confirmed that the
-  onstart hook captures both variables, but nothing confirms that this key
-  may destroy its own instance. An onstart hook saves the variables, because ssh sessions may not
-  inherit them. Do not depend on the watchdog. `shukka cleanup` is the real
-  safety net.
+- **The watchdog fires only on a fixed timer.** It uses the `CONTAINER_ID`
+  and `CONTAINER_API_KEY` that Vast injects, and a live test confirmed that
+  this key can destroy its own instance. An onstart hook saves the variables,
+  because ssh sessions may not inherit them. The timer is `--max-duration`
+  plus `--watchdog-grace`, so after a SIGKILL the instance bills until then.
+  A heartbeat would shorten this; it is not implemented.
 - The Nix install runs on every run (about 1–2 min). There is no image with
   Nix built in, and no persistent store or binary cache. To add a CUDA cache,
   use `--nix-config 'extra-substituters = https://cache.nixos-cuda.org'`
@@ -132,9 +138,10 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
 - The build sandbox is off in the container (`sandbox = false`), because
   containers usually lack user namespaces.
 - The driver library linking expects the NVIDIA container runtime layout
-  (`/usr/lib/x86_64-linux-gnu/libcuda.so*`). This layout was correct on the
-  one live host (driver 550.107). No CUDA program has run through it yet:
-  the test app only calls `nvidia-smi`.
+  (`/usr/lib/x86_64-linux-gnu/libcuda.so*`). This layout was correct on two
+  live hosts, and a Nix-built CUDA 12.8 binary found `libcuda` through it.
+  Build against a CUDA version that the host driver supports, and filter
+  with `--min-cuda`: nixpkgs defaults to CUDA 13.x, and CUDA 12.4 is gone.
 - With `--init none`, no Nix daemon runs. The installer self-test reports a
   daemon socket error, but `nix` as root uses the store directly and works.
 - An upload of a local flake sends the whole directory (except `.git` and
