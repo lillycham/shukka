@@ -16,6 +16,9 @@ results on Vast.ai, 2026-10-30, all on RTX 3060 hosts at about $0.055/h:
   watchdog destroyed the instance 292 s later, on a 300 s timer.
 - The same test with `--heartbeat-timeout 1m`: the instance destroyed
   itself 69 s after the SIGKILL.
+- `--deploy oci` with the stock `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime`
+  image ran a PyTorch matmul on the GPU, and the watchdog armed. The whole
+  run took 3 minutes; the image pull took 2 min 46 s of that.
 
 ## Quick start
 
@@ -195,8 +198,7 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
 - An upload of a local flake sends the whole directory (except `.git` and
   `result`), untracked files included. A flake in git normally sees only
   tracked files.
-- **`--deploy oci` is tested on the mock only.** shukka does not build or
-  push the image. The flake can build it with `dockerTools`, but that needs a
+- **shukka does not build or push OCI images.** The flake can build it with `dockerTools`, but that needs a
   Linux builder or CI. Use public images only: registry credentials for a
   private image would reach the host, and hosts get no secrets.
 - Only on-demand instances are supported: no interruptible bids, no
