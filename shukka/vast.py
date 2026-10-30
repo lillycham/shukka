@@ -22,6 +22,16 @@ from .provider import Constraints, Instance, Offer, ProviderError, filter_and_so
 CLI_TIMEOUT = 60
 
 
+def redact(data: Any) -> Any:
+    """Hide key-like fields (create returns an instance_api_key) in messages."""
+    if isinstance(data, dict):
+        return {k: "<redacted>" if any(s in k.lower() for s in ("key", "token", "secret")) else redact(v)
+                for k, v in data.items()}
+    if isinstance(data, list):
+        return [redact(v) for v in data]
+    return data
+
+
 class VastProvider:
     name = "vast"
     paid = True
@@ -29,7 +39,7 @@ class VastProvider:
     def __init__(self) -> None:
         self.bin = shlex.split(os.environ.get("SHUKKA_VASTAI", "vastai"))
 
-    def _cli(self, *args: str) -> Any:
+    def _cli(self, *args: str, check_success: bool = True) -> Any:
         cmd = [*self.bin, *args, "--raw"]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=CLI_TIMEOUT)
@@ -46,8 +56,9 @@ class VastProvider:
         except ValueError:
             # The CLI prints some errors as text and still exits 0.
             raise ProviderError(f"vastai {' '.join(args[:2])}: unexpected output: {out[:500]}") from None
-        if isinstance(data, dict) and data.get("success") is False:
-            raise ProviderError(f"vastai {' '.join(args[:2])}: {data.get('msg') or data.get('error') or data}")
+        if check_success and isinstance(data, dict) and data.get("success") is False:
+            raise ProviderError(f"vastai {' '.join(args[:2])}: "
+                                f"{data.get('msg') or data.get('error') or redact(data)}")
         return data
 
     @staticmethod
@@ -87,12 +98,15 @@ class VastProvider:
         return filter_and_sort([self.parse_offer(o) for o in data or []], c)
 
     def create(self, offer: Offer, *, image: str, disk_gb: int, label: str, onstart: str) -> str:
+        # Seen live on 2026-10-30: the API answered success=false together
+        # with a valid new_contract, and the instance existed. The contract
+        # id is what counts.
         data = self._cli("create", "instance", offer.id, "--image", image,
                          "--disk", str(disk_gb), "--ssh", "--direct",
-                         "--label", label, "--onstart-cmd", onstart)
-        iid = (data or {}).get("new_contract")
+                         "--label", label, "--onstart-cmd", onstart, check_success=False)
+        iid = (data or {}).get("new_contract") if isinstance(data, dict) else None
         if not iid:
-            raise ProviderError(f"vastai create instance: no instance id in {data}")
+            raise ProviderError(f"vastai create instance: no instance id in {redact(data)}")
         return str(iid)
 
     @staticmethod
@@ -124,7 +138,8 @@ class VastProvider:
 
     def destroy(self, instance_id: str) -> None:
         try:
-            self._cli("destroy", "instance", str(instance_id))
+            # Without --yes the CLI asks [y/N] on stdin and prints "Aborted.".
+            self._cli("destroy", "instance", str(instance_id), "--yes")
         except ProviderError:
             # Already gone counts as success; anything else is re-raised.
             if self.get(instance_id) is not None:

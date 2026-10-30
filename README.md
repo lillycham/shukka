@@ -4,8 +4,10 @@ Run a Nix flake app on a rented Vast.ai GPU with one command. shukka rents
 the cheapest matching offer, installs Nix in a CUDA container, runs the app,
 streams its log, downloads its outputs, and destroys the instance.
 
-Status: MVP. The full pipeline is tested against a mock provider. It has
-**not yet run against a real Vast.ai instance** (see Limitations).
+Status: MVP. The full pipeline is tested against a mock provider. On
+2026-10-30 one real run succeeded on a Vast.ai RTX 3060: boot, Nix install,
+remote flake build, log stream, artifacts and destroy took about 4 minutes
+and cost under one cent.
 
 ## Quick start
 
@@ -110,14 +112,15 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
 
 ## Limitations and unfinished work
 
-- **Not tested on real Vast.ai.** The CLI flags and output shapes were
-  checked against the vastai 1.5.6 source, not against the live API. Do the
-  first real run with a cheap offer and a short `--max-duration`, and watch
-  the Vast console.
+- **One real run only.** The live run found two CLI quirks that are now
+  handled: `create instance` can return `success: false` with a valid
+  `new_contract`, and `destroy instance` asks `[y/N]` unless it gets `--yes`.
+  Other quirks can exist. Keep `--max-duration` short and watch the Vast
+  console for the first runs of a new workload.
 - **The watchdog is unverified.** It uses the `CONTAINER_ID` and
-  `CONTAINER_API_KEY` that Vast injects. The serverless code reads these
-  variables, but nothing confirms that this key may destroy its own
-  instance. An onstart hook saves the variables, because ssh sessions may not
+  `CONTAINER_API_KEY` that Vast injects. The live run confirmed that the
+  onstart hook captures both variables, but nothing confirms that this key
+  may destroy its own instance. An onstart hook saves the variables, because ssh sessions may not
   inherit them. Do not depend on the watchdog. `shukka cleanup` is the real
   safety net.
 - The Nix install runs on every run (about 1–2 min). There is no image with
@@ -129,8 +132,11 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
 - The build sandbox is off in the container (`sandbox = false`), because
   containers usually lack user namespaces.
 - The driver library linking expects the NVIDIA container runtime layout
-  (`/usr/lib/x86_64-linux-gnu/libcuda.so*`). It was not checked on a real
-  host.
+  (`/usr/lib/x86_64-linux-gnu/libcuda.so*`). This layout was correct on the
+  one live host (driver 550.107). No CUDA program has run through it yet:
+  the test app only calls `nvidia-smi`.
+- With `--init none`, no Nix daemon runs. The installer self-test reports a
+  daemon socket error, but `nix` as root uses the store directly and works.
 - An upload of a local flake sends the whole directory (except `.git` and
   `result`), untracked files included. A flake in git normally sees only
   tracked files.

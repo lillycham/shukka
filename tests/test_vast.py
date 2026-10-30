@@ -87,6 +87,27 @@ class ProviderTest(Base):
         ids = [o.id for o in self.p.search(Constraints(max_price=0.25))]
         self.assertEqual(ids, ["103", "105"])
 
+    def test_create_trusts_new_contract_over_success_flag(self) -> None:
+        os.environ["FAKE_VAST_CREATE_QUIRK"] = "1"
+        try:
+            offer = self.p.search(Constraints())[0]
+            iid = self.p.create(offer, image="img:1", disk_gb=20, label="shukka-q", onstart="true")
+        finally:
+            del os.environ["FAKE_VAST_CREATE_QUIRK"]
+        self.assertIsNotNone(self.p.get(iid))
+
+    def test_destroy_skips_the_confirmation_prompt(self) -> None:
+        offer = self.p.search(Constraints())[0]
+        iid = self.p.create(offer, image="img:1", disk_gb=20, label="shukka-d", onstart="true")
+        self.p.destroy(iid)
+        self.assertIsNone(self.p.get(iid))
+        self.assertIn("--yes", self.calls()[-2])  # destroy, then the verifying list
+
+    def test_errors_redact_keys(self) -> None:
+        from shukka.vast import redact
+        self.assertEqual(redact({"instance_api_key": "abc", "n": [{"token": "t", "ok": 1}]}),
+                         {"instance_api_key": "<redacted>", "n": [{"token": "<redacted>", "ok": 1}]})
+
     def test_create_passes_label_and_onstart(self) -> None:
         offer = self.p.search(Constraints())[0]
         iid = self.p.create(offer, image="img:1", disk_gb=50, label="shukka-abc",

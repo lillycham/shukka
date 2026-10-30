@@ -46,7 +46,7 @@ elif cmd == ["create", "instance"]:
     i = 0
     while i < len(rest):
         a = rest[i]
-        if a in ("--ssh", "--direct", "--raw"):
+        if a in ("--ssh", "--direct", "--raw", "--yes", "-y"):
             opts[a] = True
             i += 1
         else:
@@ -61,11 +61,19 @@ elif cmd == ["create", "instance"]:
         "ports": {"22/tcp": [{"HostIp": "0.0.0.0", "HostPort": "40022"}]},
     })
     save(st)
-    print(json.dumps({"success": True, "new_contract": iid}))
+    # FAKE_VAST_CREATE_QUIRK=1 copies a live response seen on 2026-10-30:
+    # success=false, yet the contract exists.
+    ok = os.environ.get("FAKE_VAST_CREATE_QUIRK") != "1"
+    print(json.dumps({"success": ok, "new_contract": iid, "instance_api_key": "f" * 64}))
 elif cmd == ["show", "instances"]:
     print(json.dumps(st["instances"]))
 elif cmd == ["destroy", "instance"]:
-    if os.environ.get("FAKE_VAST_FAIL") == "destroy":
+    if "--yes" not in argv and "-y" not in argv:
+        # The real 1.5.6 CLI prompts on stdin; with no answer it aborts, exit 0.
+        print(f"Are you sure you want to destroy instance {argv[2]}? This is irreversible "
+              "and will delete all data. [y/N] ")
+        print("Aborted.")
+    elif os.environ.get("FAKE_VAST_FAIL") == "destroy":
         print("Failed with error 500: oops")
     else:
         iid = int(argv[2])
