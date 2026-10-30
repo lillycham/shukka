@@ -12,6 +12,7 @@
         shukka = pkgs.python3Packages.buildPythonApplication {
           pname = "shukka";
           version = "0.1.0";
+          meta.license = pkgs.lib.licenses.mit;
           pyproject = true;
           src = ./.;
           build-system = [ pkgs.python3Packages.setuptools ];

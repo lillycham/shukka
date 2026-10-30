@@ -260,3 +260,7 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
 - If a run is killed with SIGKILL, it holds its instance until the
   heartbeat watchdog fires (10 min by default) or you run `shukka cleanup`.
   The local state stays "running" until `shukka cleanup` runs.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
