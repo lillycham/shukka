@@ -7,6 +7,8 @@ LocalTransport to run the whole pipeline without a GPU.
 Fault injection, for tests: SHUKKA_MOCK_FAIL is a comma list of
   create        create raises after the instance exists (lost response)
   ready         the instance never becomes ready
+  ready-once    the first instance never becomes ready
+  error-once    the first instance reports a host error
   destroy-once  the first destroy call raises
 """
 
@@ -59,9 +61,12 @@ class MockProvider:
     def create(self, offer: Offer, *, image: str, disk_gb: int, label: str, onstart: str) -> str:
         d = self._load()
         iid = str(d["next_id"])
+        first = d["next_id"] == 9000
         d["next_id"] += 1
         d["instances"][iid] = {"id": iid, "label": label, "image": image, "offer": offer.id,
-                               "status": "running", "onstart": onstart}
+                               "status": "running", "onstart": onstart,
+                               "stuck": first and "ready-once" in _faults(),
+                               "broken": first and "error-once" in _faults()}
         self._save(d)
         if "create" in _faults():
             raise ProviderError("mock: connection reset after create")
@@ -71,8 +76,10 @@ class MockProvider:
         i = self._load()["instances"].get(str(instance_id))
         if i is None:
             return None
-        if "ready" in _faults():
+        if "ready" in _faults() or i.get("stuck"):
             return Instance(id=i["id"], status="loading", label=i["label"])
+        if i.get("broken"):
+            return Instance(id=i["id"], status="created", label=i["label"], error="Error response from daemon: mock")
         return Instance(id=i["id"], status=i["status"], label=i["label"],
                         ssh_host="localhost", ssh_port=22)
 

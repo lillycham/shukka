@@ -25,6 +25,9 @@ REAL_NIX = os.environ.get("SHUKKA_E2E_REAL_NIX") == "1"
 CLIENT_NIX = shutil.which("nix")  # looked up before the stub goes on PATH
 
 
+# Two mock offers match with this, so a run has a next offer to try.
+LOOSE = ("--min-reliability", "0.5")
+
 class E2E(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="shukka-e2e-"))
@@ -296,6 +299,39 @@ class E2E(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("not ready", p.stderr)
         self.assert_clean()
+
+    def test_a_stuck_instance_falls_back_to_the_next_offer(self) -> None:
+        p = self.shukka(*self.run_args(opts=("--ready-timeout", "1s", *LOOSE)), extra_env={"SHUKKA_MOCK_FAIL": "ready-once"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("trying the next offer", p.stderr)
+        self.assertIn("instance 9000 destroyed", p.stderr)
+        self.assert_clean()
+
+    def test_a_host_error_falls_back_at_once(self) -> None:
+        p = self.shukka(*self.run_args(opts=LOOSE), extra_env={"SHUKKA_MOCK_FAIL": "error-once"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("failed on the host: Error response from daemon", p.stderr)
+        self.assert_clean()
+
+    def test_max_offers_one_does_not_fall_back(self) -> None:
+        p = self.shukka(*self.run_args(opts=("--ready-timeout", "1s", "--max-offers", "1", *LOOSE)),
+                        extra_env={"SHUKKA_MOCK_FAIL": "ready-once"})
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertNotIn("trying the next offer", p.stderr)
+        self.assert_clean()
+
+    def test_an_offer_pin_rents_that_offer_and_no_other(self) -> None:
+        p = self.shukka(*self.run_args(opts=("--offer", "104", "--ready-timeout", "1s", *LOOSE)),
+                        extra_env={"SHUKKA_MOCK_FAIL": "ready-once"})
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("offer 104", p.stderr)
+        self.assertNotIn("trying the next offer", p.stderr)
+        self.assert_clean()
+
+    def test_an_offer_that_does_not_match_rents_nothing(self) -> None:
+        p = self.shukka(*self.run_args(opts=("--offer", "999")))
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("does not match", p.stderr)
 
     def test_transient_destroy_failure_is_retried(self) -> None:
         p = self.shukka(*self.run_args(), extra_env={"SHUKKA_MOCK_FAIL": "destroy-once"})

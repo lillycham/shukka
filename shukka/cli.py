@@ -82,6 +82,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         target=target, args=args, constraints=c, provider=provider,
         deploy=deploy, entrypoint=entrypoint, image=a.image, identity=a.ssh_key, max_duration=max_duration,
         ready_timeout=a.ready_timeout, watchdog_grace=a.watchdog_grace,
+        offer=a.offer, max_offers=a.max_offers,
         heartbeat_timeout=a.heartbeat_timeout, out_dir=Path(a.out),
         yes=a.yes, dry_run=a.dry_run, install_nix=not a.no_install_nix, nix_config=a.nix_config)
     return runner.run(spec)
@@ -89,7 +90,7 @@ def cmd_run(a: argparse.Namespace) -> int:
 
 def cmd_offers(a: argparse.Namespace) -> int:
     try:
-        offers = runner.make_provider(a.provider).search(constraints(a))
+        offers = runner.make_provider(a.provider or "vast").search(constraints(a))
     except ProviderError as e:
         print(f"shukka: {e}", file=sys.stderr)
         return 1
@@ -154,6 +155,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--ssh-key", help="ssh identity file registered with Vast")
     r.add_argument("--max-duration", type=duration, help="workload time limit (default 1h)")
     r.add_argument("--ready-timeout", type=duration, default=900.0, help="time to wait for boot (default 15m)")
+    r.add_argument("--offer", help="rent this offer id and no other; it must still match every constraint")
+    r.add_argument("--max-offers", type=int, default=3,
+                   help="offers to try when an instance does not come up (default 3)")
     r.add_argument("--watchdog-grace", type=duration, default=900.0,
                    help="extra time after --max-duration before the on-instance watchdog "
                         "self-destructs (default 15m)")

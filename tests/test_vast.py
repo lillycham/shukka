@@ -139,6 +139,15 @@ class ProviderTest(Base):
         self.assertEqual((inst.ssh_host, inst.ssh_port), ("ssh1.vast.ai", 1234))
         self.assertFalse(inst.ready)
 
+    def test_a_daemon_error_marks_a_failed_instance(self) -> None:
+        inst = VastProvider.parse_instance({"id": 1, "actual_status": "created",
+                                            "status_msg": "Error response from daemon: failed to create task"})
+        self.assertIn("daemon", inst.error)
+
+    def test_a_running_instance_has_no_error(self) -> None:
+        inst = VastProvider.parse_instance({"id": 1, "actual_status": "running", "status_msg": "success, running x"})
+        self.assertIsNone(inst.error)
+
     def test_destroy_removes(self) -> None:
         iid = self.make_instance("shukka-d")
         self.p.destroy(iid)

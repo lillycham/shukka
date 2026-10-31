@@ -15,7 +15,7 @@ from pathlib import Path
 from . import state
 from .deploy import Deployment, LaunchPlan, make_deployment
 from .mock import MockProvider
-from .provider import Constraints, Instance, Offer, Provider, ProviderError
+from .provider import BootFailed, Constraints, Instance, Offer, Provider, ProviderError
 from .state import Run
 from .transport import Heartbeat, LocalTransport, SSHTransport, Transport, TransportError, tee
 from .vast import VastProvider
@@ -64,6 +64,8 @@ class RunSpec:
     dry_run: bool = False
     install_nix: bool = True
     nix_config: str = ""
+    offer: str | None = None  # rent this offer and no other
+    max_offers: int = 3  # offers to try when an instance does not come up
 
 
 class Interrupted(BaseException):
@@ -148,8 +150,15 @@ def run(spec: RunSpec) -> int:
         r.set(state.ABORTED, error="no matching offer")
         say("no offer matches the constraints")
         return EXIT_NO_OFFER
+    if spec.offer is not None:
+        offers = [o for o in offers if o.id == spec.offer]
+        if not offers:
+            r.set(state.ABORTED, error=f"offer {spec.offer} does not match")
+            say(f"offer {spec.offer} is gone or does not match the constraints")
+            return EXIT_NO_OFFER
     offer = offers[0]
     say(f"selected {offer.summary()} ({len(offers)} matched)")
+    offers = offers[:max(1, spec.max_offers)]
 
     if spec.dry_run:
         say("dry run: nothing will be rented")
@@ -158,6 +167,7 @@ def run(spec: RunSpec) -> int:
         for line in deployment.describe(spec, "/workspace/shukka"):
             say(f"  {deployment.name}: {line}")
         say(f"  max duration {spec.max_duration:.0f}s, worst-case cost ${offer.price * spec.max_duration / 3600:.2f}")
+        say(f"  tries up to {len(offers)} offer(s) if an instance does not come up")
         for o in offers[1:5]:
             say(f"  alternative: {o.summary()}")
         r.set(state.DRY_RUN, offer=offer.raw)
@@ -171,7 +181,7 @@ def run(spec: RunSpec) -> int:
     transport: Transport | None = None
     try:
         with interrupts_as_exceptions():
-            rc, transport = _provision_and_run(spec, provider, deployment, plan, r, offer)
+            rc, transport = _provision_and_run(spec, provider, deployment, plan, r, offers)
     except (KeyboardInterrupt, Interrupted) as e:
         say(f"interrupted ({type(e).__name__} {e}); cleaning up")
         r.set(error=f"interrupted: {e}")
@@ -211,20 +221,37 @@ def run(spec: RunSpec) -> int:
     return rc
 
 
-def _provision_and_run(spec: RunSpec, provider: Provider, deployment: Deployment, plan: LaunchPlan,
-                       r: Run, offer: Offer) -> tuple[int, Transport]:
+def _boot_first(spec: RunSpec, provider: Provider, plan: LaunchPlan, r: Run,
+                offers: list[Offer]) -> tuple[Instance, Transport]:
+    """Boot the first offer that comes up. A failed instance is destroyed before the next is rented."""
+    for n, offer in enumerate(offers):
+        try:
+            return _boot(spec, provider, plan, r, offer)
+        except BootFailed as e:
+            if n == len(offers) - 1:
+                raise
+            say(f"error: {e}; trying the next offer")
+            r._transport = None
+            if not destroy_run(r, provider):
+                raise ProviderError(f"could not destroy instance {r.instance_id}; renting no more") from e
+            r.set(instance_id=None)
+    raise ProviderError("no offers to try")
+
+
+def _boot(spec: RunSpec, provider: Provider, plan: LaunchPlan, r: Run,
+          offer: Offer) -> tuple[Instance, Transport]:
     label = state.label_for(r.run_id)
     r.set(state.CREATING, offer=offer.raw)
     try:
         iid = provider.create(offer, image=plan.image, disk_gb=spec.constraints.disk_gb,
                               label=label, onstart=plan.onstart)
-    except ProviderError:
+    except ProviderError as e:
         # The request may have succeeded even though the response was lost.
         found = _find_by_label(provider, label)
         if found:
             r.set(instance_id=found.id)
             say(f"create reported an error but instance {found.id} exists; it will be destroyed")
-        raise
+        raise BootFailed(f"create failed for offer {offer.id}: {e}") from e
     r.set(state.PROVISIONED, instance_id=iid)
     say(f"instance {iid} created (label {label}); waiting for it to start")
 
@@ -234,7 +261,9 @@ def _provision_and_run(spec: RunSpec, provider: Provider, deployment: Deployment
     while time.monotonic() < deadline:
         inst = provider.get(iid)
         if inst is None:
-            raise ProviderError(f"instance {iid} disappeared while starting")
+            raise BootFailed(f"instance {iid} disappeared while starting")
+        if inst.error:
+            raise BootFailed(f"instance {iid} failed on the host: {inst.error[:200]}")
         if inst.status != last_status:
             say(f"instance status: {inst.status}")
             last_status = inst.status
@@ -242,13 +271,21 @@ def _provision_and_run(spec: RunSpec, provider: Provider, deployment: Deployment
             break
         time.sleep(float(os.environ.get("SHUKKA_POLL_S", "10")))
     else:
-        raise TimeoutError(f"instance {iid} not ready after {spec.ready_timeout:.0f}s (status {last_status})")
+        raise BootFailed(f"instance {iid} not ready after {spec.ready_timeout:.0f}s (status {last_status})")
 
     transport = make_transport(provider, inst, spec.identity)
     r._transport = transport  # so the interrupt handler can reach it
     say(f"connecting: {transport.describe()}")
-    transport.wait_reachable(timeout=max(60.0, deadline - time.monotonic()))
+    try:
+        transport.wait_reachable(timeout=max(60.0, deadline - time.monotonic()))
+    except (TransportError, TimeoutError) as e:
+        raise BootFailed(str(e)) from e
+    return inst, transport
 
+
+def _provision_and_run(spec: RunSpec, provider: Provider, deployment: Deployment, plan: LaunchPlan,
+                       r: Run, offers: list[Offer]) -> tuple[int, Transport]:
+    inst, transport = _boot_first(spec, provider, plan, r, offers)
     mode_env = deployment.prepare(transport, spec)
     args_file = f"{transport.work}/args"
     transport.put_file(args_file, b"".join(a.encode() + b"\0" for a in spec.args))

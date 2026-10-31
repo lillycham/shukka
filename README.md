@@ -145,6 +145,10 @@ cannot silently drop a limit. `examples/cuda-check` has a complete job.
    offset it reached. The log is also saved to the state directory.
 7. **Collect** everything the app writes to `$SHUKKA_OUT` into
    `./shukka-out/<run-id>/`. This also happens when the workload fails.
+   If an instance does not come up, shukka destroys it and rents the next
+   offer, up to `--max-offers` (default 3). A create error, a host error in
+   `status_msg`, `--ready-timeout` and a refused ssh all count. A failure
+   after the workload starts does not. `--offer ID` rents one offer only.
 8. **Destroy**, retry up to 4 times, then poll until the instance has gone
    from `show instances`.
 
@@ -250,8 +254,9 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
   private image would reach the host, and hosts get no secrets.
 - Only on-demand instances are supported: no interruptible bids, no
   multi-node, no volumes.
-- One offer is tried. If the create fails, shukka does not fall back to the
-  next offer.
+- The worst-case cost counts the offer price only. Storage and bandwidth are
+  extra, and download prices differ 15-fold between hosts. A 30 min Nix run
+  that fetched CUDA cost $0.26 against a worst case of $0.03.
 - Artifacts are downloaded only at the end, as one tar stream over ssh. The
   download does not resume.
 - The `ssh` host key is accepted on first use (`accept-new`), and host keys

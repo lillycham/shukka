@@ -119,9 +119,13 @@ class VastProvider:
         if i.get("public_ipaddr") and ports:
             host = i["public_ipaddr"].strip()
             port = ports[0].get("HostPort")
-        return Instance(id=str(i["id"]), status=str(i.get("actual_status") or "unknown"),
+        status = str(i.get("actual_status") or "unknown")
+        message = str(i.get("status_msg") or "")
+        failed = status != "running" and message.lower().startswith("error")
+        return Instance(id=str(i["id"]), status=status,
                         label=i.get("label"), ssh_host=host,
-                        ssh_port=int(port) if port else None)
+                        ssh_port=int(port) if port else None,
+                        error=message if failed else None)
 
     def list(self) -> list[Instance]:
         data = self._cli("show", "instances")

@@ -10,6 +10,10 @@ class ProviderError(RuntimeError):
     pass
 
 
+class BootFailed(ProviderError):
+    """The instance did not come up. No workload ran, so another offer can be tried."""
+
+
 @dataclass
 class Constraints:
     gpu_names: list[str] = field(default_factory=list)  # allow-list, e.g. ["RTX_4090"]; [] = any
@@ -45,6 +49,7 @@ class Instance:
     label: str | None = None
     ssh_host: str | None = None
     ssh_port: int | None = None
+    error: str | None = None  # the host says the instance cannot start
 
     @property
     def ready(self) -> bool:
