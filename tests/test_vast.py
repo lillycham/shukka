@@ -144,6 +144,15 @@ class ProviderTest(Base):
                                             "status_msg": "Error response from daemon: failed to create task"})
         self.assertIn("daemon", inst.error)
 
+    def test_a_full_disk_marks_a_failed_instance(self) -> None:
+        inst = VastProvider.parse_instance({"id": 1, "actual_status": "loading",
+                                            "status_msg": "Status: failed to copy: write data: no space left on device"})
+        self.assertIn("no space", inst.error)
+
+    def test_a_slow_pull_is_not_a_failure(self) -> None:
+        inst = VastProvider.parse_instance({"id": 1, "actual_status": "loading", "status_msg": "2a4b: Verifying Checksum"})
+        self.assertIsNone(inst.error)
+
     def test_a_running_instance_has_no_error(self) -> None:
         inst = VastProvider.parse_instance({"id": 1, "actual_status": "running", "status_msg": "success, running x"})
         self.assertIsNone(inst.error)

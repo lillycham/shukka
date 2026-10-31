@@ -32,6 +32,9 @@ def redact(data: Any) -> Any:
     return data
 
 
+# Words of a status_msg that mean the instance will not start. Vast still says "loading" or "created".
+FAILURES = ("error response from daemon", "failed to", "no space left")
+
 class VastProvider:
     name = "vast"
     paid = True
@@ -121,7 +124,7 @@ class VastProvider:
             port = ports[0].get("HostPort")
         status = str(i.get("actual_status") or "unknown")
         message = str(i.get("status_msg") or "")
-        failed = status != "running" and message.lower().startswith("error")
+        failed = status != "running" and any(w in message.lower() for w in FAILURES)
         return Instance(id=str(i["id"]), status=status,
                         label=i.get("label"), ssh_host=host,
                         ssh_port=int(port) if port else None,
