@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from shukka import runner, state
@@ -179,6 +180,16 @@ class ProviderTest(Base):
             self.p.search(Constraints())
         with self.assertRaises(ProviderError):
             self.p.list()
+
+    def test_malformed_instance_lists_do_not_prove_absence(self) -> None:
+        responses = (None, {}, {"error": "API failure"}, {"instances": None}, [{}], [{"id": None}])
+        for response in responses:
+            with (
+                self.subTest(response=response),
+                patch.object(self.p, "_cli", return_value=response),
+                self.assertRaises(ProviderError),
+            ):
+                self.p.get("rented")
 
     def test_missing_binary(self) -> None:
         os.environ["SHUKKA_VASTAI"] = str(self.tmp / "nope")

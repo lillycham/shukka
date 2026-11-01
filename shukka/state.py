@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
@@ -53,9 +54,13 @@ def label_for(run_id: str) -> str:
 
 
 def run_id_from_label(label: str | None) -> str | None:
-    if label and label.startswith(LABEL_PREFIX):
-        return label[len(LABEL_PREFIX):]
-    return None
+    if not isinstance(label, str) or not label.startswith(LABEL_PREFIX):
+        return None
+    run_id = label[len(LABEL_PREFIX):]
+    # Orphan recovery uses this name for a local state file.
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
+        return None
+    return run_id
 
 
 @dataclass

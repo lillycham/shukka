@@ -13,7 +13,14 @@ from importlib import resources
 from pathlib import Path
 
 from . import state
-from .deploy import Deployment, LaunchPlan, make_deployment
+from .deploy import (
+    COLLECT_TIMEOUT,
+    PREPARE_ALLOWANCE,
+    Deployment,
+    LaunchPlan,
+    make_deployment,
+    watchdog_onstart,
+)
 from .mock import MockProvider
 from .provider import BootFailed, Constraints, Instance, Offer, Provider, ProviderError
 from .state import Run
@@ -72,6 +79,10 @@ class Interrupted(BaseException):
     pass
 
 
+class NotConfirmed(Exception):
+    pass
+
+
 def _raise_interrupted(signum, frame):
     raise Interrupted(signal.Signals(signum).name)
 
@@ -106,10 +117,23 @@ def env_sh(values: dict[str, str]) -> bytes:
     return "".join(f"export {k}={shlex.quote(v)}\n" for k, v in values.items()).encode()
 
 
+def rental_lifetime(spec: RunSpec) -> float:
+    return (
+        spec.ready_timeout
+        + PREPARE_ALLOWANCE
+        + spec.max_duration
+        + COLLECT_TIMEOUT
+        + spec.watchdog_grace
+    )
+
+
 def confirm(offer: Offer, spec: RunSpec) -> bool:
-    worst = offer.price * spec.max_duration / 3600
+    lifetime = rental_lifetime(spec)
+    cost = offer.price * lifetime / 3600
     prompt = (f"Rent {offer.summary()}\n  for up to {spec.max_duration / 3600:.2f} h "
-              f"(at most about ${worst:.2f})? Type 'yes' to continue: ")
+              f"of workload time?\n  Watchdog cap: {lifetime / 3600:.2f} h after container start "
+              f"(about ${cost:.2f} compute at that cap).\n"
+              "  Pre-start billing and provider fees can add cost. Type 'yes' to continue: ")
     if not sys.stdin.isatty():
         say("not confirmed: stdin is not a terminal; pass --yes to rent without a prompt")
         return False
@@ -166,25 +190,26 @@ def run(spec: RunSpec) -> int:
             f"label={state.label_for(r.run_id)}")
         for line in deployment.describe(spec, "/workspace/shukka"):
             say(f"  {deployment.name}: {line}")
-        say(f"  max duration {spec.max_duration:.0f}s, worst-case cost ${offer.price * spec.max_duration / 3600:.2f}")
+        lifetime = rental_lifetime(spec)
+        say(f"  max workload duration {spec.max_duration:.0f}s; watchdog cap {lifetime:.0f}s after container start")
+        say(f"  compute at that cap: ${offer.price * lifetime / 3600:.2f}; pre-start billing and provider fees are extra")
         say(f"  tries up to {len(offers)} offer(s) if an instance does not come up")
         for o in offers[1:5]:
             say(f"  alternative: {o.summary()}")
         r.set(state.DRY_RUN, offer=offer.raw)
         return 0
 
-    if provider.paid and not spec.yes and not confirm(offer, spec):
-        r.set(state.ABORTED, error="not confirmed")
-        return EXIT_NOT_CONFIRMED
-
     rc = EXIT_INFRA
     transport: Transport | None = None
     try:
         with interrupts_as_exceptions():
             rc, transport = _provision_and_run(spec, provider, deployment, plan, r, offers)
+    except NotConfirmed:
+        _record_cleanup(r, error="not confirmed")
+        rc = EXIT_NOT_CONFIRMED
     except (KeyboardInterrupt, Interrupted) as e:
         say(f"interrupted ({type(e).__name__} {e}); cleaning up")
-        r.set(error=f"interrupted: {e}")
+        _record_cleanup(r, error=f"interrupted: {e}")
         rc = EXIT_INTERRUPTED
         if transport is None:
             transport = getattr(r, "_transport", None)
@@ -196,7 +221,7 @@ def run(spec: RunSpec) -> int:
                     pass
     except (ProviderError, TransportError, TimeoutError) as e:
         say(f"error: {e}")
-        r.set(error=str(e))
+        _record_cleanup(r, error=str(e))
         rc = EXIT_INFRA
         t = getattr(r, "_transport", None)
         if isinstance(e, TimeoutError) and t is not None:
@@ -204,27 +229,66 @@ def run(spec: RunSpec) -> int:
                 t.kill_detached()
     except Exception as e:  # never skip cleanup
         say(f"unexpected error: {type(e).__name__}: {e}")
-        r.set(error=f"{type(e).__name__}: {e}")
+        _record_cleanup(r, error=f"{type(e).__name__}: {e}")
         rc = EXIT_INFRA
     finally:
-        with signals_masked():
-            transport = transport or getattr(r, "_transport", None)
-            if transport is not None and rc != EXIT_INTERRUPTED and r.phase in (state.RUNNING, state.COLLECTING):
-                _collect(spec, r, transport)
-            if (hb := getattr(r, "_heartbeat", None)) is not None:
-                hb.stop()
-            ok = destroy_run(r, provider)
-    if not ok:
-        return rc if rc != 0 else EXIT_DESTROY_FAILED
-    if r.workload_exit is not None and rc == r.workload_exit:
+        transport = transport or getattr(r, "_transport", None)
+        rc = _finish_run(spec, r, provider, transport, rc)
+    if r.phase == state.DESTROYED and r.workload_exit is not None and rc == r.workload_exit:
         say(f"done: workload exit {rc}; instance destroyed; artifacts in {r.artifacts_dir}")
     return rc
+
+
+def _record_cleanup(r: Run, phase: str | None = None, **fields) -> None:
+    """A full disk must not prevent the provider's destroy call."""
+    try:
+        r.set(phase, **fields)
+    except Exception as e:
+        say(f"could not save cleanup state for {r.run_id}: {e}")
+
+
+def _finish_run(spec: RunSpec, r: Run, provider: Provider,
+                transport: Transport | None, rc: int) -> int:
+    should_collect = (
+        transport is not None
+        and rc != EXIT_INTERRUPTED
+        and r.phase in (state.RUNNING, state.COLLECTING)
+    )
+    with signals_masked():
+        try:
+            if should_collect:
+                _collect(spec, r, transport)
+        except Exception as e:
+            say(f"artifact collection failed: {e}; the instance will still be destroyed")
+            _record_cleanup(r, error=f"{r.error or ''}; artifacts: {e}")
+            if rc == 0:
+                rc = EXIT_INFRA
+        finally:
+            destroyed = _release_instance(r, provider)
+    if not destroyed and rc == 0:
+        return EXIT_DESTROY_FAILED
+    return rc
+
+
+def _release_instance(r: Run, provider: Provider) -> bool:
+    try:
+        heartbeat = getattr(r, "_heartbeat", None)
+        if heartbeat is not None:
+            heartbeat.stop()
+    except Exception as e:
+        say(f"could not stop heartbeat: {e}")
+    finally:
+        destroyed = destroy_run(r, provider)
+    return destroyed
 
 
 def _boot_first(spec: RunSpec, provider: Provider, plan: LaunchPlan, r: Run,
                 offers: list[Offer]) -> tuple[Instance, Transport]:
     """Boot the first offer that comes up. A failed instance is destroyed before the next is rented."""
     for n, offer in enumerate(offers):
+        needs_confirmation = provider.paid and not spec.yes
+        if needs_confirmation and not confirm(offer, spec):
+            raise NotConfirmed()
         try:
             return _boot(spec, provider, plan, r, offer)
         except BootFailed as e:
@@ -241,10 +305,14 @@ def _boot_first(spec: RunSpec, provider: Provider, plan: LaunchPlan, r: Run,
 def _boot(spec: RunSpec, provider: Provider, plan: LaunchPlan, r: Run,
           offer: Offer) -> tuple[Instance, Transport]:
     label = state.label_for(r.run_id)
+    onstart = watchdog_onstart(rental_lifetime(spec), spec.heartbeat_timeout,
+                              os.environ.get("SHUKKA_WATCHDOG_CMD", ""))
+    if plan.onstart:
+        onstart = onstart + "\n" + plan.onstart
     r.set(state.CREATING, offer=offer.raw)
     try:
         iid = provider.create(offer, image=plan.image, disk_gb=spec.constraints.disk_gb,
-                              label=label, onstart=plan.onstart)
+                              label=label, onstart=onstart)
     except ProviderError as e:
         # The request may have succeeded even though the response was lost.
         found = _find_by_label(provider, label)
@@ -283,27 +351,32 @@ def _boot(spec: RunSpec, provider: Provider, plan: LaunchPlan, r: Run,
     return inst, transport
 
 
+def _start_heartbeat(spec: RunSpec, r: Run, transport: Transport) -> None:
+    if spec.heartbeat_timeout <= 0:
+        return
+    transport.check(f"touch {shlex.quote(transport.work)}/heartbeat")
+    interval = max(1.0, min(30.0, spec.heartbeat_timeout / 3))
+    heartbeat = Heartbeat(transport, interval=interval)
+    r._heartbeat = heartbeat
+    heartbeat.start()
+
+
 def _provision_and_run(spec: RunSpec, provider: Provider, deployment: Deployment, plan: LaunchPlan,
                        r: Run, offers: list[Offer]) -> tuple[int, Transport]:
     inst, transport = _boot_first(spec, provider, plan, r, offers)
+    _start_heartbeat(spec, r, transport)
+    transport.wait_watchdog()
     mode_env = deployment.prepare(transport, spec)
     args_file = f"{transport.work}/args"
     transport.put_file(args_file, b"".join(a.encode() + b"\0" for a in spec.args))
     transport.put_file(f"{transport.work}/env.sh", env_sh({
         **mode_env,
         "SHUKKA_ARGS_FILE": args_file,
-        "SHUKKA_WATCHDOG_S": str(int(spec.max_duration + spec.watchdog_grace)),
-        "SHUKKA_HEARTBEAT_TIMEOUT_S": str(int(spec.heartbeat_timeout)),
-        "SHUKKA_WATCHDOG_CMD": os.environ.get("SHUKKA_WATCHDOG_CMD", ""),
         "SHUKKA_INSTANCE_ID": inst.id,
         "SHUKKA_RUN_ID": r.run_id,
     }), mode="600")
     transport.put_file(f"{transport.work}/bootstrap.sh", bootstrap_script(), mode="755")
 
-    if spec.heartbeat_timeout > 0:
-        hb = Heartbeat(transport, interval=max(1.0, min(30.0, spec.heartbeat_timeout / 3)))
-        hb.start()
-        r._heartbeat = hb  # stopped in run() before destroy
     r.set(state.RUNNING)
     transport.start_detached("bootstrap.sh")
     sink, close = tee(r.log_path)
@@ -317,73 +390,71 @@ def _provision_and_run(spec: RunSpec, provider: Provider, deployment: Deployment
 
 def _collect(spec: RunSpec, r: Run, transport: Transport) -> None:
     dest = (spec.out_dir / r.run_id).resolve()
-    try:
-        transport.download_dir(f"{transport.work}/out", dest)
-        r.set(artifacts_dir=str(dest))
-        n = sum(1 for p in dest.rglob("*") if p.is_file())
-        say(f"collected {n} artifact file(s) into {dest}")
-    except (TransportError, OSError) as e:
-        say(f"artifact collection failed: {e}")
-        r.set(error=(r.error or "") + f"; artifacts: {e}")
+    transport.download_dir(f"{transport.work}/out", dest, timeout=COLLECT_TIMEOUT)
+    r.set(artifacts_dir=str(dest))
+    n = sum(1 for p in dest.rglob("*") if p.is_file())
+    say(f"collected {n} artifact file(s) into {dest}")
 
 
 def _find_by_label(provider: Provider, label: str) -> Instance | None:
-    try:
-        return next((i for i in provider.list() if i.label == label), None)
-    except Exception as e:
-        say(f"could not list instances: {e}")
-        return None
+    return next((i for i in provider.list() if i.label == label), None)
+
+
+def _destroy_instance(provider: Provider, iid: str, attempts: int, verify_s: float) -> None:
+    """Retry destruction, then require a successful lookup that proves absence."""
+    for attempt in range(attempts):
+        try:
+            provider.destroy(iid)
+            break
+        except Exception as e:
+            say(f"destroy {iid} failed (attempt {attempt + 1}/{attempts}): {e}")
+            if attempt == attempts - 1:
+                raise
+            time.sleep(min(20, 2 ** attempt))
+
+    deadline = time.monotonic() + verify_s
+    while True:
+        try:
+            if provider.get(iid) is None:
+                return
+        except Exception as e:
+            say(f"could not verify destruction of {iid}: {e}")
+        if time.monotonic() >= deadline:
+            raise ProviderError(f"could not confirm instance {iid} is gone after {verify_s:.0f}s")
+        time.sleep(float(os.environ.get("SHUKKA_POLL_S", "5")))
+
+
+def _cleanup_failed(r: Run, error: Exception) -> bool:
+    _record_cleanup(r, state.DESTROY_FAILED, error=f"{r.error or ''}; cleanup: {error}")
+    identity = r.instance_id or f"unknown id (label {state.label_for(r.run_id)})"
+    bar = "!" * 72
+    say(f"\n{bar}\nINSTANCE {identity} MAY STILL BE RUNNING AND BILLING.\n"
+        f"  error: {error}\n  retry: shukka cleanup {r.run_id}\n{bar}")
+    return False
 
 
 def destroy_run(r: Run, provider: Provider, *, attempts: int = 4, verify_s: float = 120) -> bool:
     """Destroy the run's instance and confirm it is gone. Safe to repeat."""
     if r.phase in state.TERMINAL:
         return True
-    if r.instance_id is None:
-        if r.phase in (state.CREATED,):
-            r.set(state.ABORTED)
-            return True
-        # Interrupted between the create request and saving its id.
-        found = _find_by_label(provider, state.label_for(r.run_id))
-        if found is None:
-            if r.phase == state.CREATING:
-                say(f"run {r.run_id}: no instance with label {state.label_for(r.run_id)} found")
-            r.set(state.DESTROYED)
-            return True
-        r.set(instance_id=found.id)
+    if r.phase == state.CREATED:
+        _record_cleanup(r, state.ABORTED)
+        return True
 
-    iid = r.instance_id
-    r.set(state.DESTROYING)
-    err = None
-    for n in range(attempts):
-        try:
-            provider.destroy(iid)
-            err = None
-            break
-        except Exception as e:  # any failure must reach the warning below
-            err = e
-            say(f"destroy {iid} failed (attempt {n + 1}/{attempts}): {type(e).__name__}: {e}")
-            time.sleep(min(20, 2 ** n))
-    if err is None:
-        deadline = time.monotonic() + verify_s
-        while True:
-            try:
-                if provider.get(iid) is None:
-                    r.set(state.DESTROYED)
-                    say(f"instance {iid} destroyed")
-                    return True
-            except Exception as e:
-                err = e
-            if time.monotonic() >= deadline:
-                err = err or ProviderError(f"instance {iid} still listed {verify_s:.0f}s after destroy")
-                break
-            time.sleep(float(os.environ.get("SHUKKA_POLL_S", "5")))
-    r.set(state.DESTROY_FAILED, error=str(err))
-    bar = "!" * 72
-    say(f"\n{bar}\nINSTANCE {iid} MAY STILL BE RUNNING AND BILLING.\n"
-        f"  error: {err}\n  retry: shukka cleanup {r.run_id}\n"
-        f"  or:    vastai destroy instance {iid}\n{bar}")
-    return False
+    try:
+        if r.instance_id is None:
+            found = _find_by_label(provider, state.label_for(r.run_id))
+            if found is None:
+                raise ProviderError("create outcome is unresolved; no labelled instance is visible yet")
+            _record_cleanup(r, instance_id=found.id)
+        _record_cleanup(r, state.DESTROYING)
+        _destroy_instance(provider, r.instance_id, attempts, verify_s)
+    except Exception as e:
+        return _cleanup_failed(r, e)
+
+    _record_cleanup(r, state.DESTROYED)
+    say(f"instance {r.instance_id} destroyed")
+    return True
 
 
 def cleanup(run_ids: list[str], *, force: bool, orphans: bool, sweep_provider: str | None) -> int:
@@ -423,12 +494,9 @@ def cleanup(run_ids: list[str], *, force: bool, orphans: bool, sweep_provider: s
                 failed += 1
                 continue
             say(f"destroying leftover instance {inst.id} ({inst.label})")
-            try:
-                p.destroy(inst.id)
-            except ProviderError as e:
-                say(f"destroy {inst.id} failed: {e}")
+            if r is None:
+                r = Run(run_id=rid, provider=p.name, flake="(orphan)")
+            _record_cleanup(r, state.PROVISIONED, instance_id=inst.id)
+            if not destroy_run(r, p):
                 failed += 1
-            else:
-                if r is not None and r.phase != state.DESTROYED:
-                    r.set(state.DESTROYED)
     return 1 if failed else 0

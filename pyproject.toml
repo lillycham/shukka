@@ -17,4 +17,4 @@ shukka = "shukka.cli:main"
 packages = ["shukka"]
 
 [tool.setuptools.package-data]
-shukka = ["bootstrap.sh"]
+shukka = ["bootstrap.sh", "watchdog.sh"]

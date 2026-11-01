@@ -115,6 +115,8 @@ class VastProvider:
 
     @staticmethod
     def parse_instance(i: dict[str, Any]) -> Instance:
+        if not str(i["id"]).isdigit():
+            raise ValueError("invalid instance id")
         port = i.get("ssh_port")
         host = i.get("ssh_host")
         # With --direct, prefer the public IP and the mapped 22/tcp port.
@@ -133,8 +135,13 @@ class VastProvider:
     def list(self) -> list[Instance]:
         data = self._cli("show", "instances")
         if isinstance(data, dict):
-            data = data.get("instances", [])
-        return [self.parse_instance(i) for i in data or []]
+            data = data.get("instances")
+        if not isinstance(data, list):
+            raise ProviderError("vastai show instances: expected an instance list")
+        try:
+            return [self.parse_instance(i) for i in data]
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise ProviderError("vastai show instances: malformed instance data") from e
 
     def get(self, instance_id: str) -> Instance | None:
         # Go through the list: a destroyed id simply disappears from it, which

@@ -14,6 +14,7 @@ from __future__ import annotations
 import shlex
 import sys
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -22,17 +23,28 @@ from .transport import Transport
 if TYPE_CHECKING:
     from .runner import RunSpec
 
-# Saves the container env (CONTAINER_ID, CONTAINER_API_KEY) for the
-# bootstrap's watchdog, because ssh sessions may not inherit it.
-ONSTART = ("export -p | grep -E 'CONTAINER_(ID|API_KEY)=' > /root/.shukka-container-env; "
-           "chmod 600 /root/.shukka-container-env")
+# These budgets also contribute to the watchdog's total rental lifetime.
+PREPARE_ALLOWANCE = 1500
+COLLECT_TIMEOUT = 1800
+
+
+def watchdog_onstart(seconds: float, heartbeat_timeout: float, command: str = "") -> str:
+    """Send the watchdog with the create request, before SSH or uploads."""
+    script = resources.files("shukka").joinpath("watchdog.sh").read_text()
+    config = (
+        f"export SHUKKA_WATCHDOG_S={max(1, int(seconds))}\n"
+        f"export SHUKKA_HEARTBEAT_TIMEOUT_S={int(heartbeat_timeout)}\n"
+    )
+    if command:
+        config += f"export SHUKKA_WATCHDOG_CMD={shlex.quote(command)}\n"
+    return f"nohup bash -c {shlex.quote(config + script)} </dev/null >/dev/null 2>&1 &"
 
 
 @dataclass
 class LaunchPlan:
     """What Scheduling needs from Deployment to create the instance."""
     image: str
-    onstart: str = ONSTART
+    onstart: str = ""
 
 
 class Deployment(Protocol):

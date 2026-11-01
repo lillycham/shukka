@@ -159,8 +159,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--max-offers", type=int, default=3,
                    help="offers to try when an instance does not come up (default 3)")
     r.add_argument("--watchdog-grace", type=duration, default=900.0,
-                   help="extra time after --max-duration before the on-instance watchdog "
-                        "self-destructs (default 15m)")
+                   help="extra time in the watchdog cap, after boot, preparation, workload "
+                        "and collection budgets (default 15m)")
     r.add_argument("--heartbeat-timeout", type=duration, default=600.0,
                    help="the instance destroys itself if the client is silent this long "
                         "(default 10m, 0 = off)")

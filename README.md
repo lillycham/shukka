@@ -113,8 +113,8 @@ cannot silently drop a limit. `examples/cuda-check` has a complete job.
   - `nix` (default): boot a CUDA base image, install Nix, `nix run` the flake.
   - `oci`: boot the target image and run `--entrypoint` in it. Vast replaces
     the image's own entrypoint with its ssh setup, so the command must be
-    given. The image must have `bash`. It should also have `curl`, because
-    the watchdog needs it.
+    given. The image must have `bash`, `timeout`, and the usual shell tools.
+    It also needs `curl`, or `apt-get` so the watchdog can install it.
 - The two choices are independent. They meet only at create time.
 - Cleanup is a bracket around everything after the create call.
 
@@ -126,12 +126,14 @@ cannot silently drop a limit. `examples/cuda-check` has a complete job.
    Constraints are applied again on the client, and the cheapest offer wins.
 2. **Confirm.** A paid provider rents only after you type `yes` at a
    terminal, or with `--yes`. With no terminal and no `--yes`, it stops
-   (exit 4). The prompt shows the worst-case cost (price × `--max-duration`).
+   (exit 4). Each fallback offer needs its own confirmation.
+   The prompt shows the watchdog cap and compute cost at that cap.
+   Pre-start billing and provider fees can add cost.
 3. **Create** the instance (default image `nvidia/cuda:12.4.1-base-ubuntu22.04`)
    with the label `shukka-<run-id>`. The instance id goes to local state as
    soon as the API returns it.
-4. **Bootstrap** over ssh (`shukka/bootstrap.sh`): install curl if needed,
-   arm the watchdog, link the NVIDIA driver libraries into
+4. **Bootstrap** over ssh (`shukka/bootstrap.sh`): first check the watchdog
+   that the container's onstart hook starts, then link the NVIDIA driver libraries into
    `/run/opengl-driver/lib` for Nix-built CUDA programs, then run the job.
    In `nix` mode, it installs Nix with the Determinate installer
    (`--init none`) and runs `nix run <flake> -- <args>`. In `oci` mode, it
@@ -166,6 +168,14 @@ successful workload, 4 for no confirmation, and 130 for an interrupt.
 - If destroy cannot be confirmed, shukka prints a large warning with the
   instance id and the commands to fix it, and exits non-zero. It never fails
   silently.
+- A failed instance lookup never proves that an instance is gone.
+  After an uncertain create, shukka retains the unresolved state and stops fallback.
+  A later `cleanup` can recover the instance by its label.
+  If no instance appears, check the provider console; shukka cannot prove that the create failed.
+- Artifact collection cannot prevent the destroy attempt, even if the transfer times out
+  or the local state disk is full. Artifact failure gives a nonzero exit code.
+  Shukka preserves any partial local download, then destroys the instance to stop charges.
+  Remote artifacts are not recoverable after destruction.
 - `shukka run` warns about unfinished runs whose client process has died.
 - `shukka cleanup` is idempotent:
   - It destroys the instance of every unfinished run whose client has died.
@@ -175,13 +185,18 @@ successful workload, 4 for no confirmation, and 130 for an interrupt.
   - It sweeps the account for `shukka-*` instances. If such an instance has
     no local state (for example, it is from another machine), cleanup reports
     it as an ORPHAN and exits 1. Add `--orphans` to destroy those instances.
-- On the instance, a watchdog destroys the instance in two cases:
+- The container's onstart hook starts a watchdog, before SSH or job upload.
+  The client checks that it is present before it uploads or runs the job.
+  The watchdog destroys the instance in two cases:
   - The client sends no heartbeat for `--heartbeat-timeout` (default
     10 min; 0 turns it off). The client touches `heartbeat` on the instance
     about every 30 s, until it starts to destroy the instance. A SIGKILL, a
     laptop that sleeps or a lost network all stop the heartbeat.
-  - The hard cap is reached: `--max-duration` plus `--watchdog-grace`
-    (default 15 min).
+  - The hard cap is reached. It includes `--ready-timeout`, a 25 min preparation
+    allowance, `--max-duration`, a 30 min collection allowance, and `--watchdog-grace`
+    (default 15 min). The cap starts in the onstart hook.
+  Before the first SSH heartbeat, the hard cap protects the instance.
+  A live heartbeat cannot extend that cap. The watchdog retries failed destroy requests.
   The self-destroy uses Vast's per-instance key. A live test confirmed that
   this key can destroy its own instance.
 - If the bootstrap process dies without an exit code (for example, an OOM
@@ -223,10 +238,13 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
   `new_contract`, and `destroy instance` asks `[y/N]` unless it gets `--yes`.
   Other quirks can exist. Keep `--max-duration` short and watch the Vast
   console for the first runs of a new workload.
-- **The watchdog depends on the onstart hook.** It uses the `CONTAINER_ID` and `CONTAINER_API_KEY` that
-  Vast injects. An onstart hook saves them, because ssh sessions may not
-  inherit them. If the onstart hook does not run, there is no watchdog;
-  the log then has no "watchdog armed" line.
+- **The watchdog depends on the container and onstart hook.** It uses the `CONTAINER_ID`
+  and `CONTAINER_API_KEY` that Vast injects. If the container never starts,
+  the hook fails, or required tools cannot be installed, no working watchdog exists.
+  A connected client refuses to upload the job without a watchdog and attempts destruction.
+  A client killed before container start cannot guarantee cleanup; use `shukka cleanup`
+  and the provider console for recovery. Full protection needs a provider-side expiry
+  or an independent controller.
 - The Nix install runs on every run (about 1–2 min). There is no image with
   Nix built in, and no persistent store or binary cache. To add a CUDA cache,
   use `--nix-config 'extra-substituters = https://cache.nixos-cuda.org'`
@@ -254,9 +272,9 @@ Mock fault injection: set `SHUKKA_MOCK_FAIL` to a comma list of
   private image would reach the host, and hosts get no secrets.
 - Only on-demand instances are supported: no interruptible bids, no
   multi-node, no volumes.
-- The worst-case cost counts the offer price only. Storage and bandwidth are
+- The compute estimate counts the offer price only. Storage and bandwidth are
   extra, and download prices differ 15-fold between hosts. A 30 min Nix run
-  that fetched CUDA cost $0.26 against a worst case of $0.03.
+  that fetched CUDA cost $0.26 against the old $0.03 estimate.
 - Artifacts are downloaded only at the end, as one tar stream over ssh. The
   download does not resume.
 - The `ssh` host key is accepted on first use (`accept-new`), and host keys

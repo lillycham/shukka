@@ -13,6 +13,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -21,6 +22,45 @@ from typing import IO, Callable
 
 class TransportError(RuntimeError):
     pass
+
+
+def _stop_process(proc: subprocess.Popen) -> None:
+    """Each transfer process owns its group, including any local shell children."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def _transfer(source: list[str], destination: list[str], timeout: float, action: str) -> None:
+    """Bound the whole pipeline, including both process waits and stderr output."""
+    deadline = time.monotonic() + timeout
+    processes = []
+    with tempfile.TemporaryFile() as errors:
+        try:
+            producer = subprocess.Popen(source, stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
+            processes.append(producer)
+            consumer = subprocess.Popen(destination, stdin=producer.stdout, stdout=subprocess.DEVNULL,
+                                        stderr=errors, start_new_session=True)
+            processes.append(consumer)
+            producer.stdout.close()
+            consumer.wait(timeout=max(0, deadline - time.monotonic()))
+            producer.wait(timeout=max(0, deadline - time.monotonic()))
+            if producer.returncode != 0 or consumer.returncode != 0:
+                errors.seek(0, os.SEEK_END)
+                errors.seek(max(0, errors.tell() - 1000))
+                detail = errors.read().decode(errors="replace")
+                raise TransportError(f"{action} failed: {detail}")
+        except subprocess.TimeoutExpired as e:
+            raise TransportError(f"{action} timed out after {timeout}s") from e
+        finally:
+            for proc in processes:
+                _stop_process(proc)
+            if processes and producer.stdout is not None:
+                producer.stdout.close()
 
 
 class Transport:
@@ -61,32 +101,31 @@ class Transport:
         self.check(f"mkdir -p \"$(dirname {q})\" && cat > {q} && chmod {mode} {q}", input=data)
 
     def upload_dir(self, local: Path, remote: str, timeout: float = 600) -> None:
-        tar = subprocess.Popen(["tar", "-C", str(local), "--exclude", "./.git", "--exclude", "./result",
-                                "-czf", "-", "."], stdout=subprocess.PIPE)
+        source = ["tar", "-C", str(local), "--exclude", "./.git", "--exclude", "./result", "-czf", "-", "."]
         q = shlex.quote(remote)
-        try:
-            p = subprocess.run(self.argv(f"mkdir -p {q} && tar -C {q} -xzf -"), stdin=tar.stdout,
-                               capture_output=True, timeout=timeout)
-        finally:
-            tar.stdout.close()
-            tar.wait()
-        if tar.returncode != 0 or p.returncode != 0:
-            raise TransportError(f"upload failed: {p.stderr.decode(errors='replace')[-500:]}")
+        destination = self.argv(f"mkdir -p {q} && tar -C {q} -xzf -")
+        _transfer(source, destination, timeout, "upload")
 
     def download_dir(self, remote: str, local: Path, timeout: float = 1800) -> None:
         local.mkdir(parents=True, exist_ok=True)
         q = shlex.quote(remote)
-        src = subprocess.Popen(self.argv(f"test -d {q} && tar -C {q} -czf - ."),
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            untar = subprocess.run(["tar", "-C", str(local), "-xzf", "-"], stdin=src.stdout,
-                                   capture_output=True, timeout=timeout)
-        finally:
-            src.stdout.close()
-            src.wait()
-        if src.returncode != 0 or untar.returncode != 0:
-            raise TransportError(f"download failed: {src.stderr.read().decode(errors='replace')[-500:]}"
-                                 f"{untar.stderr.decode(errors='replace')[-500:]}")
+        source = self.argv(f"test -d {q} && tar -C {q} -czf - .")
+        destination = ["tar", "-C", str(local), "-xzf", "-"]
+        _transfer(source, destination, timeout, "download")
+
+    def wait_watchdog(self) -> None:
+        w = shlex.quote(self.work)
+        command = f"""
+for attempt in {{1..130}}; do
+    if [ -f {w}/watchdog.ready ] && kill -0 "$(cat {w}/watchdog.pid)" 2>/dev/null; then
+        exit 0
+    fi
+    sleep 1
+done
+cat {w}/watchdog.log >&2
+exit 1
+"""
+        self.check(command, timeout=140)
 
     def start_detached(self, script: str) -> None:
         """Run `script` (a path relative to work) detached, logging to run.log."""

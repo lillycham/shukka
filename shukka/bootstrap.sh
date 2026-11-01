@@ -12,9 +12,6 @@
 #     SHUKKA_INSTALL_NIX  1 to install Nix if it is missing
 #   command mode:
 #     SHUKKA_COMMAND_FILE file with the NUL-separated command to run
-#   SHUKKA_WATCHDOG_S   hard cap: seconds after which the instance destroys itself
-#   SHUKKA_HEARTBEAT_TIMEOUT_S  destroy if $W/heartbeat is this stale (0 = off)
-#   SHUKKA_WATCHDOG_CMD optional command that replaces the Vast self-destroy
 #   SHUKKA_INSTANCE_ID  the provider's instance id
 
 set -uo pipefail
@@ -27,74 +24,42 @@ finish() {
   echo "$1" > "$W/exit_code.tmp" && mv "$W/exit_code.tmp" "$W/exit_code"
   exit "$1"
 }
-trap 'echo "[shukka] bootstrap terminated"; finish 143' TERM INT
 log() { echo "[shukka] $*"; }
+
+# Called by the TERM/INT trap.
+# shellcheck disable=SC2329
+terminate_bootstrap() {
+  log "bootstrap terminated"
+  finish 143
+}
+trap 'terminate_bootstrap' TERM INT
 
 export SHUKKA_OUT="$W/out"
 mkdir -p "$SHUKKA_OUT"
 
-# Vast's onstart hook saves the container env (CONTAINER_ID etc.) here,
-# because ssh sessions do not always inherit it.
-[ -f /root/.shukka-container-env ] && set -a && . /root/.shukka-container-env && set +a
+# The provider onstart hook arms this before any client preparation.
+cat "$W/watchdog.ready" || finish 95
 
 mode=${SHUKKA_MODE:-nix}
-need_pkgs=()
-command -v curl >/dev/null || need_pkgs+=(curl ca-certificates)
-[ "$mode" = nix ] && ! command -v xz >/dev/null && need_pkgs+=(xz-utils)
-if [ ${#need_pkgs[@]} -gt 0 ] && command -v apt-get >/dev/null && ! command -v nix >/dev/null; then
-  log "installing ${need_pkgs[*]}"
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${need_pkgs[@]}" \
-    || { log "apt-get failed"; finish 90; }
-fi
-
-# Dead-man switch: the instance destroys itself when the client's heartbeat
-# goes stale (SHUKKA_HEARTBEAT_TIMEOUT_S, 0 = off) or at the hard cap
-# (SHUKKA_WATCHDOG_S). On Vast it uses the instance's own restricted key;
-# SHUKKA_WATCHDOG_CMD replaces that (the mock tests use it).
-self_destroy() {
-  if [ -n "${SHUKKA_WATCHDOG_CMD:-}" ]; then
-    bash -c "$SHUKKA_WATCHDOG_CMD"
-  else
-    curl -fsS -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" \
-      "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/"
+install_bootstrap_tools() {
+  if [ "$mode" != nix ]; then
+    return
+  fi
+  if command -v nix >/dev/null || command -v xz >/dev/null; then
+    return
+  fi
+  log "installing xz-utils"
+  export DEBIAN_FRONTEND=noninteractive
+  if ! apt-get update -qq; then
+    log "apt-get update failed"
+    finish 90
+  fi
+  if ! apt-get install -y -qq --no-install-recommends xz-utils; then
+    log "apt-get install failed"
+    finish 90
   fi
 }
-mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
-
-cap=${SHUKKA_WATCHDOG_S:-0}
-hb=${SHUKKA_HEARTBEAT_TIMEOUT_S:-0}
-can_destroy=0
-if [ -n "${SHUKKA_WATCHDOG_CMD:-}" ]; then
-  can_destroy=1
-elif [ -n "${CONTAINER_API_KEY:-}" ] && [ -n "${CONTAINER_ID:-}" ]; then
-  if command -v curl >/dev/null; then can_destroy=1
-  else log "WARNING: no curl in the image, so the watchdog is off; only the client can destroy this instance"
-  fi
-fi
-if [ "$can_destroy" = 1 ] && { [ "$cap" -gt 0 ] || [ "$hb" -gt 0 ]; }; then
-  touch "$W/heartbeat"
-  (
-    trap - TERM INT
-    echo "$BASHPID" > "$W/watchdog.pid"
-    start=$(date +%s)
-    poll=15
-    if [ "$hb" -gt 0 ] && [ "$hb" -lt 60 ]; then poll=$(( hb / 4 > 0 ? hb / 4 : 1 )); fi
-    while sleep "$poll"; do
-      now=$(date +%s)
-      if [ "$cap" -gt 0 ] && [ $(( now - start )) -ge "$cap" ]; then
-        reason="hard cap of ${cap}s reached"; break
-      fi
-      # mtime has whole-second resolution, so compare strictly.
-      if [ "$hb" -gt 0 ] && [ $(( now - $(mtime "$W/heartbeat") )) -gt "$hb" ]; then
-        reason="no client heartbeat for ${hb}s"; break
-      fi
-    done
-    echo "[shukka] watchdog: $reason; destroying instance ${SHUKKA_INSTANCE_ID:-${CONTAINER_ID:-?}}"
-    self_destroy || echo "[shukka] watchdog: self-destroy failed"
-  ) >> "$W/watchdog.log" 2>&1 &
-  log "watchdog armed: heartbeat timeout ${hb}s, hard cap ${cap}s"
-fi
+install_bootstrap_tools
 
 # Nix-built CUDA programs look for the driver in /run/opengl-driver/lib.
 # The NVIDIA container runtime injects it under the distro's lib dir.
@@ -110,7 +75,16 @@ for d in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/local/nvidia/lib64; do
 done
 command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
-read_nul() { local f=$1 a; out_arr=(); [ -s "$f" ] || return 0; while IFS= read -r -d '' a; do out_arr+=("$a"); done < "$f"; }
+read_nul() {
+  local f=$1 a
+  out_arr=()
+  if [ ! -s "$f" ]; then
+    return
+  fi
+  while IFS= read -r -d '' a; do
+    out_arr+=("$a")
+  done < "$f"
+}
 read_nul "${SHUKKA_ARGS_FILE:-/dev/null}"
 args=("${out_arr[@]}")
 
@@ -152,7 +126,15 @@ esac
 log "${cmd[*]} ${args[*]:-}"
 "${cmd[@]}" "${args[@]}" &
 child=$!
-trap 'log "terminating workload"; kill -TERM $child 2>/dev/null; wait $child; finish 143' TERM INT
+# Called by the TERM/INT trap.
+# shellcheck disable=SC2329
+terminate_workload() {
+  log "terminating workload"
+  kill -TERM "$child" 2>/dev/null
+  wait "$child"
+  finish 143
+}
+trap 'terminate_workload' TERM INT
 wait $child
 rc=$?
 log "workload exited with $rc"

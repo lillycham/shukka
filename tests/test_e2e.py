@@ -287,6 +287,46 @@ class E2E(unittest.TestCase):
         self.assertNotIn("destroying", wd.read_text())
         self.assert_clean()
 
+    def test_sigkill_during_preparation_still_triggers_watchdog(self) -> None:
+        # Pause at the upload boundary, before bootstrap.sh exists.
+        script = '''
+import os
+import time
+from pathlib import Path
+from shukka.deploy import NixDeployment
+from shukka.runner import RunSpec, run
+
+def paused_upload(self, transport, spec):
+    marker = Path(os.environ["SHUKKA_STATE_DIR"]) / "preparation-started"
+    marker.touch()
+    time.sleep(60)
+
+NixDeployment.prepare = paused_upload
+raise SystemExit(run(RunSpec("github:example/job", provider="mock", heartbeat_timeout=3)))
+'''
+        proc = subprocess.Popen([sys.executable, "-c", script], cwd=self.tmp, env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 20
+            marker = self.state / "preparation-started"
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue(marker.exists(), "client never reached preparation")
+            [r] = self.runs()
+            work = self.state / "mock-remote" / r["instance_id"]
+            self.assertTrue((work / "watchdog.ready").exists())
+            self.assertFalse((work / "bootstrap.sh").exists())
+            proc.kill()
+            proc.communicate(timeout=10)
+            deadline = time.monotonic() + 15
+            while self.instances() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assert_clean()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=10)
+
     def test_lost_create_response_still_destroys(self) -> None:
         p = self.shukka(*self.run_args(), extra_env={"SHUKKA_MOCK_FAIL": "create"})
         self.assertEqual(p.returncode, 1, p.stderr)

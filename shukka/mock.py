@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
+import subprocess
+import sys
 from pathlib import Path
 
 from . import state
@@ -68,6 +71,16 @@ class MockProvider:
                                "stuck": first and "ready-once" in _faults(),
                                "broken": first and "error-once" in _faults()}
         self._save(d)
+        work = state.state_dir() / "mock-remote" / iid
+        watchdog_command = f"{shlex.quote(sys.executable)} -m shukka.mock {iid}"
+        env = {
+            **os.environ,
+            "SHUKKA_WORK": str(work),
+            "SHUKKA_INSTANCE_ID": iid,
+            "SHUKKA_WATCHDOG_CMD": os.environ.get("SHUKKA_WATCHDOG_CMD") or watchdog_command,
+        }
+        subprocess.run(["bash", "-c", onstart], env=env, check=True, timeout=30,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if "create" in _faults():
             raise ProviderError("mock: connection reset after create")
         return iid
